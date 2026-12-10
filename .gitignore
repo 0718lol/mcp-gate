@@ -1,0 +1,19 @@
+# Rust
+/target
+
+# Web
+/web/node_modules
+/web/dist
+/web/.vite
+
+# Runtime data
+*.db
+*.db-shm
+*.db-wal
+.mcp-gate/
+
+# OS & Editors
+.DS_Store
+.vscode/
+.idea/
+*.swp

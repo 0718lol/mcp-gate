@@ -1,0 +1,65 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/gate-protocol",
+    "crates/gate-redact",
+    "crates/gate-policy",
+    "crates/gate-recorder",
+    "crates/gate-server",
+    "crates/gate-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+license = "MIT"
+repository = "https://github.com/0718lol/mcp-gate"
+homepage = "https://github.com/0718lol/mcp-gate"
+description = "Zero-trust local firewall, bidirectional secret redactor, and flight recorder for AI Agents and MCP servers"
+keywords = ["mcp", "ai-agents", "security", "firewall", "proxy"]
+categories = ["command-line-utilities", "development-tools", "network-programming"]
+
+[workspace.dependencies]
+anyhow = "1"
+axum = { version = "0.8", features = ["ws"] }
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+dirs = "6"
+futures-util = "0.3"
+globset = "0.4"
+hex = "0.4"
+mime_guess = "2"
+rand = "0.9"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+rust-embed = "8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+sha2 = "0.10"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = { version = "1", features = ["v4"] }
+
+gate-protocol = { path = "crates/gate-protocol" }
+gate-redact = { path = "crates/gate-redact" }
+gate-policy = { path = "crates/gate-policy" }
+gate-recorder = { path = "crates/gate-recorder" }
+gate-server = { path = "crates/gate-server" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

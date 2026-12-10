@@ -1,0 +1,35 @@
+# mcp-gate audit-only policy
+# Observe everything in Flight Recorder, redact secrets, warn on tool rug-pulls,
+# and take snapshots on writes without interrupting your workflow.
+version: 1
+preset: audit-only
+
+security:
+  tool_pinning: warn
+  prompt_injection_scan: warn
+  redact_secrets:
+    outbound: true
+    inbound: true
+    custom_patterns: []
+
+loop_breaker:
+  enabled: false
+  max_identical_calls: 10
+  window_seconds: 60
+
+snapshots:
+  enabled: true
+  max_file_size_mb: 10
+  retention_days: 7
+
+rules:
+  - name: snapshot-all-writes
+    match:
+      tools: ["write_*", "edit_*", "delete_*", "patch_*"]
+    action: allow
+    snapshot: true
+
+  - name: allow-all
+    match:
+      tools: ["*"]
+    action: allow

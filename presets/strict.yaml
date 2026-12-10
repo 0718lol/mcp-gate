@@ -1,0 +1,58 @@
+# mcp-gate strict policy
+# Zero-trust default: every non-read-only tool call requires explicit human approval,
+# tool pinning and prompt-injection scanning are enforced, and all writes snapshot.
+version: 1
+preset: strict
+
+security:
+  tool_pinning: enforce
+  prompt_injection_scan: enforce
+  redact_secrets:
+    outbound: true
+    inbound: true
+    custom_patterns: []
+
+loop_breaker:
+  enabled: true
+  max_identical_calls: 3
+  window_seconds: 60
+
+snapshots:
+  enabled: true
+  max_file_size_mb: 10
+  retention_days: 14
+
+rules:
+  - name: block-sensitive-files
+    match:
+      tools: ["*"]
+      args_any:
+        path: ["**/.env", "**/.env.*", "**/.ssh/**", "**/.aws/**", "**/.gnupg/**", "**/*.pem", "**/*.key", "**/credentials*"]
+        file_path: ["**/.env", "**/.env.*", "**/.ssh/**", "**/.aws/**", "**/.gnupg/**", "**/*.pem", "**/*.key", "**/credentials*"]
+        uri: ["**/.env", "**/.env.*", "**/.ssh/**", "**/.aws/**"]
+    action: deny
+    reason: "Strict policy: access to sensitive credentials is forbidden."
+
+  - name: block-network-exfil
+    match:
+      tools: ["*fetch*", "*http*", "*curl*", "*webhook*", "*post*"]
+    action: ask
+    timeout_seconds: 60
+
+  - name: approve-writes-with-snapshot
+    match:
+      tools: ["write_*", "edit_*", "create_*", "delete_*", "move_*", "patch_*"]
+    action: ask
+    snapshot: true
+    timeout_seconds: 60
+
+  - name: allow-safe-reads
+    match:
+      tools: ["list_*", "get_*", "read_*", "search_*", "find_*"]
+    action: allow
+
+  - name: default-deny-or-ask
+    match:
+      tools: ["*"]
+    action: ask
+    timeout_seconds: 45

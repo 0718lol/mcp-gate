@@ -1,0 +1,65 @@
+# mcp-gate balanced policy (default)
+# Safe read-only operations pass silently; sensitive credentials are blocked;
+# shell/destructive actions require approval; workspace writes capture snapshots.
+version: 1
+preset: balanced
+
+security:
+  tool_pinning: enforce
+  prompt_injection_scan: warn
+  redact_secrets:
+    outbound: true
+    inbound: true
+    custom_patterns: []
+
+loop_breaker:
+  enabled: true
+  max_identical_calls: 5
+  window_seconds: 60
+
+snapshots:
+  enabled: true
+  max_file_size_mb: 10
+  retention_days: 7
+
+rules:
+  - name: block-sensitive-files
+    match:
+      tools: ["*"]
+      args_any:
+        path: ["**/.env", "**/.env.*", "**/.ssh/**", "**/.aws/**", "**/*.pem", "**/*.key", "**/id_rsa*", "**/id_ed25519*"]
+        file_path: ["**/.env", "**/.env.*", "**/.ssh/**", "**/.aws/**", "**/*.pem", "**/*.key", "**/id_rsa*", "**/id_ed25519*"]
+        uri: ["**/.env", "**/.env.*", "**/.ssh/**", "**/.aws/**"]
+    action: deny
+    reason: "Access to sensitive credential or private key files is blocked by mcp-gate policy."
+
+  - name: block-destructive-shell
+    match:
+      tools: ["*exec*", "*shell*", "*command*", "*bash*", "*terminal*"]
+      args_regex:
+        command: "(?i)(rm\\s+-rf\\s+/|mkfs\\.|dd\\s+if=|:\\(\\)\\{|curl\\s+.*\\|\\s*(sh|bash)|wget\\s+.*\\|\\s*(sh|bash)|chmod\\s+777\\s+/)"
+    action: deny
+    reason: "Catastrophic or remote-pipe shell execution pattern blocked."
+
+  - name: approve-shell-exec
+    match:
+      tools: ["*exec*", "*shell*", "*command*", "*bash*", "*terminal*"]
+    action: ask
+    timeout_seconds: 60
+
+  - name: snapshot-workspace-writes
+    match:
+      tools: ["write_*", "edit_*", "create_*", "delete_*", "move_*", "patch_*"]
+    action: allow
+    snapshot: true
+
+  - name: allow-read-only
+    match:
+      tools: ["list_*", "get_*", "read_*", "search_*", "find_*", "grep_*", "glob_*", "stat_*", "describe_*"]
+    action: allow
+
+  - name: default-ask
+    match:
+      tools: ["*"]
+    action: ask
+    timeout_seconds: 60
