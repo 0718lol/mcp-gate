@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/assets/social-preview.png" alt="mcp-gate 封面图" width="100%" />
+
 # `mcp-gate`
 
 **面向 AI Agent 与 MCP Server 的零信任本地防火墙、双向密钥脱敏代理、工具投毒检测器与飞行记录仪。**
@@ -53,6 +55,10 @@ mcp-gate demo
 3. 隐藏 `<IMPORTANT>` 指令与零宽 Unicode 字符的恶意工具被自动剥离；
 4. `src/auth.rs` 被 Agent 改坏后，在 **Time-Travel Snapshots** 中一键无损回滚；
 5. 高危 `run_command` 挂起等待你在浏览器实时点击 **放行 / 拒绝（并附理由反馈给 Agent）**。
+
+<p align="center">
+  <img src="docs/assets/console-demo.png" alt="mcp-gate 内嵌实时 Web 控制台实拍截图" width="100%" />
+</p>
 
 ---
 

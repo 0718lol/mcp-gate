@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/assets/social-preview.png" alt="mcp-gate — Zero-trust local firewall, secret redactor, tool-poisoning detector, and flight recorder for MCP" width="100%" />
+
 # `mcp-gate`
 
 **Zero-trust local firewall, bidirectional secret redactor, tool-poisoning detector, and flight recorder for AI Agents & MCP servers.**
@@ -48,6 +50,10 @@ mcp-gate demo
 ```
 
 Open the printed `http://127.0.0.1:7474/?token=...` URL in your browser to watch `.env` path-traversal blocking, bidirectional secret redaction, Tool Poisoning / Unicode smuggling stripping, native OS approval notifications, line-by-line diff snapshots, and **1-click Rollback** live.
+
+<p align="center">
+  <img src="docs/assets/console-demo.png" alt="mcp-gate live embedded Web Console showing pending shell approval, secret redaction, and tool-poisoning interception" width="100%" />
+</p>
 
 ---
 
