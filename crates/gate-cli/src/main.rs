@@ -380,13 +380,13 @@ async fn main() -> Result<()> {
                     let tool = ev.tool_name.as_deref().unwrap_or("");
                     rendered.push_str(&format!(
                         "{},{},{},{},{},{},{},{},{},{}\n",
-                        ev.id,
+                        csv_escape(&ev.id),
                         ev.created_at,
-                        ev.server_name,
-                        ev.rpc_method,
-                        tool,
-                        ev.decision,
-                        ev.matched_rule,
+                        csv_escape(&ev.server_name),
+                        csv_escape(&ev.rpc_method),
+                        csv_escape(tool),
+                        csv_escape(&ev.decision),
+                        csv_escape(&ev.matched_rule),
                         ev.secrets_redacted_count,
                         ev.est_tokens,
                         ev.latency_ms
@@ -412,4 +412,18 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// RFC 4180 CSV field escaper with spreadsheet formula-injection neutralization.
+fn csv_escape(field: &str) -> String {
+    let safe = if field.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        format!("'{field}")
+    } else {
+        field.to_string()
+    };
+    if safe.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", safe.replace('"', "\"\""))
+    } else {
+        safe
+    }
 }

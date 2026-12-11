@@ -29,6 +29,10 @@ rules:
       args_any:
         path: ["**/.env", "**/.env.*", "**/.ssh/**", "**/.aws/**", "**/*.pem", "**/*.key", "**/id_rsa*", "**/id_ed25519*"]
         file_path: ["**/.env", "**/.env.*", "**/.ssh/**", "**/.aws/**", "**/*.pem", "**/*.key", "**/id_rsa*", "**/id_ed25519*"]
+        filepath: ["**/.env", "**/.env.*", "**/.ssh/**", "**/.aws/**", "**/*.pem", "**/*.key", "**/id_rsa*", "**/id_ed25519*"]
+        target: ["**/.env", "**/.env.*", "**/.ssh/**", "**/.aws/**", "**/*.pem", "**/*.key", "**/id_rsa*", "**/id_ed25519*"]
+        destination: ["**/.env", "**/.env.*", "**/.ssh/**", "**/.aws/**", "**/*.pem", "**/*.key", "**/id_rsa*", "**/id_ed25519*"]
+        source: ["**/.env", "**/.env.*", "**/.ssh/**", "**/.aws/**", "**/*.pem", "**/*.key", "**/id_rsa*", "**/id_ed25519*"]
         uri: ["**/.env", "**/.env.*", "**/.ssh/**", "**/.aws/**"]
     action: deny
     reason: "Access to sensitive credential or private key files is blocked by mcp-gate policy."

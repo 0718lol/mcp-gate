@@ -103,6 +103,55 @@ impl GatePipeline {
 
         let tool_label = tool_name.clone().unwrap_or_else(|| method.clone());
 
+        // 0. Block direct `tools/call` against any tool currently flagged as poisoned or drifted!
+        let sec = &self.policy.config().security;
+        if method == "tools/call" {
+            if let Ok(Some(pin_status)) = self
+                .recorder
+                .get_tool_pin_status(&self.server_name, &tool_label)
+            {
+                let blocked_poisoned = pin_status == "poisoned"
+                    && (sec.prompt_injection_scan == EnforcementMode::Enforce
+                        || sec.tool_pinning == EnforcementMode::Enforce);
+                let blocked_drifted =
+                    pin_status == "drifted" && sec.tool_pinning == EnforcementMode::Enforce;
+
+                if blocked_poisoned || blocked_drifted {
+                    let (redacted_args, outbound_findings) = self.redactor.redact_json(&raw_args);
+                    let args_redacted_json =
+                        serde_json::to_string(&redacted_args).unwrap_or_else(|_| "{}".to_string());
+                    let reason = format!(
+                        "Direct invocation of tool '{tool_label}' blocked: tool status is '{pin_status}'. Re-trust it in the mcp-gate console if this change was intentional."
+                    );
+                    let ev = EventRecord {
+                        id: event_id,
+                        session_id: self.session_id.clone(),
+                        server_name: self.server_name.clone(),
+                        rpc_method: method,
+                        tool_name,
+                        decision: "blocked_poisoning".to_string(),
+                        matched_rule: "tool-pinning-enforce-call".to_string(),
+                        reason: Some(reason.clone()),
+                        args_redacted_json,
+                        result_redacted_json: None,
+                        secrets_redacted_count: outbound_findings.len(),
+                        est_tokens: 0,
+                        latency_ms: started_at.elapsed().as_millis() as u64,
+                        created_at: Utc::now().timestamp_millis(),
+                    };
+                    let _ = self.recorder.record_event(&ev);
+                    self.hub.publish_event(&ev);
+
+                    return PreForwardOutcome::ShortCircuit(JsonRpcResponse::error(
+                        req.id,
+                        error_codes::TOOL_POISONING_BLOCKED,
+                        format!("[mcp-gate] {reason}"),
+                        Some(json!({ "status": pin_status })),
+                    ));
+                }
+            }
+        }
+
         // 1. Outbound secret redaction (always compute redacted view for audit & UI!)
         let (redacted_args, outbound_findings) = self.redactor.redact_json(&raw_args);
         let outbound_redactions = outbound_findings.len();
@@ -313,11 +362,25 @@ impl GatePipeline {
             if self.policy.config().security.redact_secrets.inbound && inbound_redactions > 0 {
                 resp.result = Some(redacted_res);
             }
-        } else if let Some(ref err) = resp.error {
-            let err_val = serde_json::to_value(err).unwrap_or(Value::Null);
-            let (redacted_err, findings) = self.redactor.redact_json(&err_val);
+        } else if let Some(ref mut err) = resp.error {
+            let (redacted_msg, mut findings) = self.redactor.redact_text(&err.message);
+            let mut redacted_data_val = None;
+            if let Some(ref data) = err.data {
+                let (rd, data_findings) = self.redactor.redact_json(data);
+                findings.extend(data_findings);
+                redacted_data_val = Some(rd);
+            }
             inbound_redactions = findings.len();
-            result_redacted_json = serde_json::to_string(&redacted_err).ok();
+
+            if self.policy.config().security.redact_secrets.inbound && inbound_redactions > 0 {
+                err.message = redacted_msg;
+                if let Some(rd) = redacted_data_val {
+                    err.data = Some(rd);
+                }
+            }
+            let audit_err = serde_json::to_value(&*err).unwrap_or(Value::Null);
+            let (audit_redacted, _) = self.redactor.redact_json(&audit_err);
+            result_redacted_json = serde_json::to_string(&audit_redacted).ok();
         }
 
         // Record tool calls & resource reads (skip noisy ping/initialize unless desired)

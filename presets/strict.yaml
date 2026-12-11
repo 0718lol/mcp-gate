@@ -29,6 +29,10 @@ rules:
       args_any:
         path: ["**/.env", "**/.env.*", "**/.ssh/**", "**/.aws/**", "**/.gnupg/**", "**/*.pem", "**/*.key", "**/credentials*"]
         file_path: ["**/.env", "**/.env.*", "**/.ssh/**", "**/.aws/**", "**/.gnupg/**", "**/*.pem", "**/*.key", "**/credentials*"]
+        filepath: ["**/.env", "**/.env.*", "**/.ssh/**", "**/.aws/**", "**/.gnupg/**", "**/*.pem", "**/*.key", "**/credentials*"]
+        target: ["**/.env", "**/.env.*", "**/.ssh/**", "**/.aws/**", "**/.gnupg/**", "**/*.pem", "**/*.key", "**/credentials*"]
+        destination: ["**/.env", "**/.env.*", "**/.ssh/**", "**/.aws/**", "**/.gnupg/**", "**/*.pem", "**/*.key", "**/credentials*"]
+        source: ["**/.env", "**/.env.*", "**/.ssh/**", "**/.aws/**", "**/.gnupg/**", "**/*.pem", "**/*.key", "**/credentials*"]
         uri: ["**/.env", "**/.env.*", "**/.ssh/**", "**/.aws/**"]
     action: deny
     reason: "Strict policy: access to sensitive credentials is forbidden."

@@ -172,6 +172,7 @@ impl Recorder {
                 tool_name TEXT NOT NULL,
                 description TEXT NOT NULL,
                 schema_sha256 TEXT NOT NULL,
+                pending_sha256 TEXT,
                 poisoning_json TEXT NOT NULL DEFAULT '[]',
                 status TEXT NOT NULL DEFAULT 'trusted',
                 first_seen_at INTEGER NOT NULL,
@@ -194,6 +195,9 @@ impl Recorder {
             CREATE INDEX IF NOT EXISTS idx_snapshots_created ON snapshots(created_at DESC);
             ",
         )?;
+
+        // Graceful schema migration for databases created by v0.1.0 before `pending_sha256` existed
+        let _ = conn.execute("ALTER TABLE tool_pins ADD COLUMN pending_sha256 TEXT", []);
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -280,8 +284,14 @@ impl Recorder {
             bind_values.push(d.to_string());
         }
         if let Some(q) = search.filter(|s| !s.is_empty()) {
-            sql.push_str(" AND (tool_name LIKE ? OR args_redacted_json LIKE ? OR matched_rule LIKE ? OR server_name LIKE ?)");
-            let pat = format!("%{q}%");
+            sql.push_str(
+                " AND (tool_name LIKE ? ESCAPE '\\' OR args_redacted_json LIKE ? ESCAPE '\\' OR matched_rule LIKE ? ESCAPE '\\' OR server_name LIKE ? ESCAPE '\\')",
+            );
+            let escaped = q
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            let pat = format!("%{escaped}%");
             bind_values.push(pat.clone());
             bind_values.push(pat.clone());
             bind_values.push(pat.clone());
@@ -342,10 +352,11 @@ impl Recorder {
 
         if !poisoning_findings.is_empty() {
             conn.execute(
-                "INSERT INTO tool_pins (server_name, tool_name, description, schema_sha256, poisoning_json, status, first_seen_at, last_verified_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'poisoned', ?6, ?6)
+                "INSERT INTO tool_pins (server_name, tool_name, description, schema_sha256, pending_sha256, poisoning_json, status, first_seen_at, last_verified_at)
+                 VALUES (?1, ?2, ?3, ?4, ?4, ?5, 'poisoned', ?6, ?6)
                  ON CONFLICT(server_name, tool_name) DO UPDATE SET
                     description = excluded.description,
+                    pending_sha256 = excluded.pending_sha256,
                     poisoning_json = excluded.poisoning_json,
                     status = 'poisoned',
                     last_verified_at = excluded.last_verified_at",
@@ -366,8 +377,8 @@ impl Recorder {
         match existing {
             None => {
                 conn.execute(
-                    "INSERT INTO tool_pins (server_name, tool_name, description, schema_sha256, poisoning_json, status, first_seen_at, last_verified_at)
-                     VALUES (?1, ?2, ?3, ?4, '[]', 'trusted', ?5, ?5)",
+                    "INSERT INTO tool_pins (server_name, tool_name, description, schema_sha256, pending_sha256, poisoning_json, status, first_seen_at, last_verified_at)
+                     VALUES (?1, ?2, ?3, ?4, NULL, '[]', 'trusted', ?5, ?5)",
                     params![
                         server_name,
                         tool.name,
@@ -380,7 +391,7 @@ impl Recorder {
             }
             Some((expected_sha, _status)) if expected_sha == tool.fingerprint_sha256 => {
                 conn.execute(
-                    "UPDATE tool_pins SET last_verified_at = ?1, status = 'trusted', poisoning_json = '[]'
+                    "UPDATE tool_pins SET last_verified_at = ?1, status = 'trusted', pending_sha256 = NULL, poisoning_json = '[]'
                      WHERE server_name = ?2 AND tool_name = ?3",
                     params![now, server_name, tool.name],
                 )?;
@@ -388,9 +399,15 @@ impl Recorder {
             }
             Some((expected_sha, _status)) => {
                 conn.execute(
-                    "UPDATE tool_pins SET status = 'drifted', description = ?1, last_verified_at = ?2
-                     WHERE server_name = ?3 AND tool_name = ?4",
-                    params![tool.description, now, server_name, tool.name],
+                    "UPDATE tool_pins SET status = 'drifted', description = ?1, pending_sha256 = ?2, last_verified_at = ?3
+                     WHERE server_name = ?4 AND tool_name = ?5",
+                    params![
+                        tool.description,
+                        tool.fingerprint_sha256,
+                        now,
+                        server_name,
+                        tool.name
+                    ],
                 )?;
                 Ok(PinVerification::RugPullDetected {
                     expected_sha256: expected_sha,
@@ -398,6 +415,23 @@ impl Recorder {
                 })
             }
         }
+    }
+
+    /// Returns the stored trust status (`"trusted"`, `"drifted"`, or `"poisoned"`) for a tool if pinned.
+    pub fn get_tool_pin_status(
+        &self,
+        server_name: &str,
+        tool_name: &str,
+    ) -> Result<Option<String>, RecorderError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let status = conn
+            .query_row(
+                "SELECT status FROM tool_pins WHERE server_name = ?1 AND tool_name = ?2",
+                params![server_name, tool_name],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(status)
     }
 
     pub fn list_tool_pins(&self) -> Result<Vec<ToolPinRecord>, RecorderError> {
@@ -431,7 +465,12 @@ impl Recorder {
         let now = Utc::now().timestamp_millis();
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let updated = conn.execute(
-            "UPDATE tool_pins SET status = 'trusted', poisoning_json = '[]', last_verified_at = ?1
+            "UPDATE tool_pins
+             SET schema_sha256 = COALESCE(pending_sha256, schema_sha256),
+                 pending_sha256 = NULL,
+                 status = 'trusted',
+                 poisoning_json = '[]',
+                 last_verified_at = ?1
              WHERE server_name = ?2 AND tool_name = ?3",
             params![now, server_name, tool_name],
         )?;
@@ -699,12 +738,20 @@ impl Recorder {
     fn read_blob_preview(&self, sha: &str, max_bytes: usize) -> Option<String> {
         let path = self.blobs_dir.join(sha);
         let bytes = fs::read(path).ok()?;
-        let slice = if bytes.len() > max_bytes {
-            &bytes[..max_bytes]
-        } else {
-            &bytes
-        };
-        String::from_utf8(slice.to_vec()).ok()
+        let mut end = bytes.len().min(max_bytes);
+        let prefix = &bytes[..end];
+        // Heuristic: reject likely binary files containing NUL bytes
+        if prefix.contains(&0) {
+            return None;
+        }
+        // Back up at most 3 bytes if `max_bytes` cut through a multi-byte UTF-8 character
+        while end > 0 && std::str::from_utf8(&bytes[..end]).is_err() {
+            if bytes.len().min(max_bytes) - end >= 3 {
+                return None;
+            }
+            end -= 1;
+        }
+        std::str::from_utf8(&bytes[..end]).ok().map(String::from)
     }
 }
 
@@ -778,5 +825,30 @@ mod tests {
             recorder.verify_or_pin_tool("web-mcp", &v2, &[]).unwrap(),
             PinVerification::RugPullDetected { .. }
         ));
+        assert_eq!(
+            recorder
+                .get_tool_pin_status("web-mcp", "fetch")
+                .unwrap()
+                .as_deref(),
+            Some("drifted")
+        );
+
+        // Re-trusting must promote the new pending SHA so subsequent calls verify cleanly!
+        recorder.trust_tool_pin("web-mcp", "fetch").unwrap();
+        assert!(matches!(
+            recorder.verify_or_pin_tool("web-mcp", &v2, &[]).unwrap(),
+            PinVerification::Verified
+        ));
+    }
+
+    #[test]
+    fn blob_preview_handles_multibyte_utf8_truncation_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let recorder = Recorder::open(dir.path()).unwrap();
+        // Repeat 3-byte Chinese char '中' so byte index 10 falls mid-codepoint
+        let content = "中".repeat(10);
+        let sha = recorder.write_blob(content.as_bytes()).unwrap();
+        let preview = recorder.read_blob_preview(&sha, 10).unwrap();
+        assert_eq!(preview, "中中中");
     }
 }

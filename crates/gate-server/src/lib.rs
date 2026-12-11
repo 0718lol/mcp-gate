@@ -537,13 +537,29 @@ async fn static_handler(uri: Uri) -> Response {
     let path = uri.path().trim_start_matches('/');
     let asset_path = if path.is_empty() { "index.html" } else { path };
 
+    let security_headers = [
+        (header::X_FRAME_OPTIONS, "DENY"),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (
+            header::CONTENT_SECURITY_POLICY,
+            "frame-ancestors 'none'; base-uri 'self'",
+        ),
+        (header::REFERRER_POLICY, "no-referrer"),
+    ];
+
     if let Some(file) = WebAssets::get(asset_path) {
         let mime = mime_guess::from_path(asset_path).first_or_octet_stream();
-        return ([(header::CONTENT_TYPE, mime.as_ref())], file.data).into_response();
+        return (
+            security_headers,
+            [(header::CONTENT_TYPE, mime.as_ref())],
+            file.data,
+        )
+            .into_response();
     }
 
     if let Some(index) = WebAssets::get("index.html") {
         return (
+            security_headers,
             [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
             index.data,
         )

@@ -2,6 +2,19 @@
 
 All notable changes to `mcp-gate` are documented in this file.
 
+## [0.1.1] - 2026-12-11
+
+### Security & Bug Fixes
+- **Block direct `tools/call` on flagged tools**: Previously, poisoned or rug-pulled tools were stripped from `tools/list` but could still be invoked if an agent guessed or memorized the tool name. Direct calls to `poisoned`/`drifted` tools now short-circuit with `-32004`.
+- **Fix Re-Trust Pin SHA-256 promotion**: Persist `pending_sha256` on tool drift (with automatic `ALTER TABLE` migration) so clicking **Re-Trust Pin** atomically promotes the new SHA-256 fingerprint instead of re-flagging on the next `tools/list`.
+- **Close symlinked-parent-directory bypass**: Resolve symlinks via deepest existing ancestor directory (`canonicalize_with_ancestor`) so writes to not-yet-created files inside symlinked folders (e.g. `./harmless_dir/authorized_keys -> ~/.ssh/authorized_keys`) are caught.
+- **Percent-decode `file://` URIs**: Decode `%2e%2e` and `%2f` sequences before path glob matching and expand sensitive-file presets to cover `filepath`, `target`, `source`, and `destination` argument keys.
+- **Redact secrets in upstream JSON-RPC error responses**: Apply inbound secret redaction to `resp.error.message` and `resp.error.data` before forwarding errors to LLM clients (not only in SQLite audit logs).
+- **Harden Streamable HTTP proxy (`mcp-gate proxy`)**: Add connect/request timeouts, preserve `Accept`, `Authorization`, `Mcp-Session-Id`, and `Mcp-Protocol-Version` headers bidirectionally (including notifications), and handle empty `202 Accepted` responses cleanly.
+- **Fix stdio shutdown race (`mcp-gate wrap`)**: Drain in-flight spawned request tasks via `JoinSet` before closing upstream stdin, and return `-32010` (`UPSTREAM_ERROR`) if the child server exits unexpectedly.
+- **Add anti-clickjacking headers on embedded Web Console**: Emit `X-Frame-Options: DENY`, `Content-Security-Policy: frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer`.
+- **UTF-8 safe blob previews, SQL LIKE escaping & RFC 4180 CSV export**: Prevent multi-byte UTF-8 truncation errors in snapshot previews, escape `%`/`_`/`\` in SQLite event search, and escape quotes/commas/spreadsheet formulas in `mcp-gate export --format csv`.
+
 ## [0.1.0] - 2026-12-10
 
 ### Added

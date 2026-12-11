@@ -518,7 +518,7 @@ dependencies = [
 
 [[package]]
 name = "gate-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -542,7 +542,7 @@ dependencies = [
 
 [[package]]
 name = "gate-policy"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dirs",
  "gate-protocol",
@@ -558,7 +558,7 @@ dependencies = [
 
 [[package]]
 name = "gate-protocol"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hex",
  "regex",
@@ -570,7 +570,7 @@ dependencies = [
 
 [[package]]
 name = "gate-recorder"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "dirs",
@@ -587,7 +587,7 @@ dependencies = [
 
 [[package]]
 name = "gate-redact"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hex",
  "regex",
@@ -599,7 +599,7 @@ dependencies = [
 
 [[package]]
 name = "gate-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "chrono",

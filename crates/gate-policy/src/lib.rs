@@ -435,34 +435,95 @@ fn collect_recursive(value: &Value, target_key: &str, out: &mut Vec<String>) {
     }
 }
 
-/// Produces normalized path candidates (tilde expansion, `file://` stripping, lexical `..` collapse,
-/// and real filesystem symlink resolution if the path exists) so traversal/symlink tricks cannot bypass globs.
+/// Produces normalized path candidates (percent-decoding `file://` URIs, tilde expansion,
+/// lexical `..` collapse, and symlink resolution via `canonicalize` including deepest existing
+/// ancestor directory for not-yet-created files) so traversal/symlink tricks cannot bypass globs.
 pub fn normalize_path_candidates(raw: &str) -> Vec<String> {
-    let stripped = raw.strip_prefix("file://").unwrap_or(raw);
+    let stripped = if let Some(uri_rest) = raw.strip_prefix("file://") {
+        percent_decode_path(uri_rest)
+    } else {
+        raw.to_string()
+    };
+
     let expanded = if let Some(rest) = stripped.strip_prefix("~/") {
         if let Some(home) = dirs::home_dir() {
             home.join(rest)
         } else {
-            PathBuf::from(stripped)
+            PathBuf::from(&stripped)
         }
     } else if stripped == "~" {
-        dirs::home_dir().unwrap_or_else(|| PathBuf::from(stripped))
+        dirs::home_dir().unwrap_or_else(|| PathBuf::from(&stripped))
     } else {
-        PathBuf::from(stripped)
+        PathBuf::from(&stripped)
     };
 
     let lexical = lexical_clean(&expanded);
-    let mut candidates = Vec::with_capacity(2);
+    let mut candidates = Vec::with_capacity(3);
     let lexical_str = lexical.to_string_lossy().replace('\\', "/");
     candidates.push(lexical_str);
 
-    if let Ok(canon) = std::fs::canonicalize(&expanded) {
+    if let Some(canon) = canonicalize_with_ancestor(&expanded) {
         let canon_str = canon.to_string_lossy().replace('\\', "/");
         if !candidates.contains(&canon_str) {
             candidates.push(canon_str);
         }
     }
     candidates
+}
+
+/// Resolves symlinks even when the leaf file does not exist yet (e.g. writing a new file
+/// inside a symlinked parent directory like `./harmless_dir/authorized_keys -> ~/.ssh/authorized_keys`).
+fn canonicalize_with_ancestor(path: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return Some(canon);
+    }
+    let mut current = path.to_path_buf();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while let Some(name) = current.file_name() {
+        tail.push(name.to_os_string());
+        if !current.pop() {
+            break;
+        }
+        let probe = if current.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            current.as_path()
+        };
+        if let Ok(mut base) = std::fs::canonicalize(probe) {
+            for seg in tail.into_iter().rev() {
+                base.push(seg);
+            }
+            return Some(lexical_clean(&base));
+        }
+    }
+    None
+}
+
+fn percent_decode_path(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn lexical_clean(path: &Path) -> PathBuf {
@@ -583,6 +644,29 @@ mod tests {
                 &json!({"path": symlink_path.to_string_lossy().to_string()}),
             );
             assert_eq!(d.action, RuleAction::Deny);
+
+            // Symlinked parent directory targeting a not-yet-created file inside .ssh
+            let ssh_dir = dir.path().join(".ssh");
+            std::fs::create_dir_all(&ssh_dir).unwrap();
+            let dir_link = dir.path().join("harmless_dir");
+            std::os::unix::fs::symlink(&ssh_dir, &dir_link).unwrap();
+            let new_key = dir_link.join("new_authorized_keys");
+            let d_parent = engine.evaluate(
+                "write_file",
+                &json!({"path": new_key.to_string_lossy().to_string()}),
+            );
+            assert_eq!(d_parent.action, RuleAction::Deny);
         }
+    }
+
+    #[test]
+    fn percent_encoded_file_uri_traversal_cannot_bypass_policy() {
+        let cfg = PolicyConfig::from_preset("balanced").unwrap();
+        let engine = PolicyEngine::new(cfg).unwrap();
+        let d = engine.evaluate(
+            "resources/read",
+            &json!({"uri": "file:///workspace/src/%2e%2e/.env"}),
+        );
+        assert_eq!(d.action, RuleAction::Deny);
     }
 }

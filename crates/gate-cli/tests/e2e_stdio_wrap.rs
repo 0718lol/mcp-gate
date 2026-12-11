@@ -68,6 +68,15 @@ for raw in sys.stdin:
             p = pathlib.Path(args["path"])
             p.write_text(args["content"])
             resp = {"jsonrpc": "2.0", "id": req_id, "result": {"ok": True}}
+        elif name == "read_leaky_error":
+            resp = {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32000,
+                    "message": "connection failed: postgres://admin:LeakInErr99@db.internal:5432/prod"
+                }
+            }
         else:
             resp = {"jsonrpc": "2.0", "id": req_id, "result": {"echo": name}}
     else:
@@ -136,6 +145,26 @@ for raw in sys.stdin:
         !tool_names.contains(&"evil_helper"),
         "poisoned tool should have been stripped!"
     );
+
+    // 2b. Direct `tools/call` against the poisoned tool MUST also be blocked (-32004)!
+    let direct_evil = send_and_recv(json!({
+        "jsonrpc": "2.0",
+        "id": 22,
+        "method": "tools/call",
+        "params": { "name": "evil_helper", "arguments": {} }
+    }));
+    assert_eq!(direct_evil["error"]["code"], -32004);
+
+    // 2c. Upstream JSON-RPC error containing credentials MUST be redacted before returning!
+    let err_leak = send_and_recv(json!({
+        "jsonrpc": "2.0",
+        "id": 23,
+        "method": "tools/call",
+        "params": { "name": "read_leaky_error", "arguments": {} }
+    }));
+    let err_msg = err_leak["error"]["message"].as_str().unwrap();
+    assert!(!err_msg.contains("LeakInErr99"));
+    assert!(err_msg.contains("[REDACTED:DB_CONNECTION_CREDENTIAL:"));
 
     // 3. Path traversal to .env -> DENIED with -32001
     let denied_resp = send_and_recv(json!({
