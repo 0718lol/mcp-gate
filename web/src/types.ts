@@ -11,8 +11,11 @@ export interface EventRecord {
   result_redacted_json: string | null;
   secrets_redacted_count: number;
   est_tokens: number;
+  tokens_saved?: number;
   latency_ms: number;
   created_at: number;
+  prev_hash?: string | null;
+  event_hash?: string | null;
 }
 
 export interface PendingApproval {
@@ -23,6 +26,7 @@ export interface PendingApproval {
   reason: string | null;
   args_redacted_json: string;
   loop_breaker_tripped: boolean;
+  taint_escalated?: boolean;
   created_at: number;
   expires_at: number;
 }
@@ -71,6 +75,7 @@ export interface OverviewStats {
   approved_count: number;
   secrets_redacted: number;
   total_est_tokens: number;
+  total_tokens_saved?: number;
   pinned_tools: number;
   flagged_tools: number;
   snapshots_count: number;

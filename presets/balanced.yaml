@@ -7,10 +7,20 @@ preset: balanced
 security:
   tool_pinning: enforce
   prompt_injection_scan: warn
+  ssrf_guard:
+    enabled: true
+    block_private_ips: true
+    blocked_domains: []
+  taint_tracking:
+    enabled: true
   redact_secrets:
     outbound: true
     inbound: true
     custom_patterns: []
+
+output_guard:
+  enabled: true
+  max_result_tokens: 8000
 
 loop_breaker:
   enabled: true

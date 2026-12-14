@@ -233,6 +233,104 @@ pub fn estimate_tokens(value: &Value) -> usize {
     (ascii_tokens + non_ascii_tokens).max(1)
 }
 
+#[derive(Debug, Clone)]
+pub struct CompactionOutcome {
+    pub compacted_value: Value,
+    pub original_tokens: usize,
+    pub compacted_tokens: usize,
+    pub tokens_saved: usize,
+}
+
+/// Compacts an oversized MCP `tools/call` result when its estimated token count exceeds
+/// `max_tokens`. Preserves head and tail context cleanly on UTF-8 char boundaries and
+/// inserts an actionable pointer to the archived full output on disk.
+pub fn compact_tool_result(
+    value: &Value,
+    max_tokens: usize,
+    archive_path_hint: &str,
+) -> Option<CompactionOutcome> {
+    if max_tokens == 0 {
+        return None;
+    }
+    let original_tokens = estimate_tokens(value);
+    if original_tokens <= max_tokens {
+        return None;
+    }
+
+    // Target ~70% of max_tokens budget in chars (~3.5 chars/token average)
+    let budget_chars = (max_tokens * 3).max(400);
+    let notice = format!(
+        "\n\n... [mcp-gate compacted oversized output: ~{original_tokens} tokens exceeded limit {max_tokens}; full output archived at {archive_path_hint}] ...\n\n"
+    );
+
+    let compacted_value = if let Some(obj) = value.as_object() {
+        if let Some(content) = obj.get("content").and_then(|c| c.as_array()) {
+            let item_count = content.len().max(1);
+            let per_item_budget = (budget_chars / item_count).max(200);
+            let new_content: Vec<Value> = content
+                .iter()
+                .map(|item| {
+                    if let Some(item_obj) = item.as_object() {
+                        if let Some(text) = item_obj.get("text").and_then(|t| t.as_str()) {
+                            let mut cloned = item_obj.clone();
+                            cloned.insert(
+                                "text".to_string(),
+                                Value::String(truncate_head_tail(text, per_item_budget, &notice)),
+                            );
+                            return Value::Object(cloned);
+                        }
+                    }
+                    item.clone()
+                })
+                .collect();
+            let mut new_obj = obj.clone();
+            new_obj.insert("content".to_string(), Value::Array(new_content));
+            Value::Object(new_obj)
+        } else {
+            let raw = serde_json::to_string_pretty(value).unwrap_or_default();
+            serde_json::json!({
+                "content": [{
+                    "type": "text",
+                    "text": truncate_head_tail(&raw, budget_chars, &notice),
+                }],
+                "_mcp_gate_compacted": true,
+            })
+        }
+    } else {
+        let raw = serde_json::to_string_pretty(value).unwrap_or_default();
+        Value::String(truncate_head_tail(&raw, budget_chars, &notice))
+    };
+
+    let compacted_tokens = estimate_tokens(&compacted_value);
+    let tokens_saved = original_tokens.saturating_sub(compacted_tokens);
+    if tokens_saved == 0 {
+        return None;
+    }
+
+    Some(CompactionOutcome {
+        compacted_value,
+        original_tokens,
+        compacted_tokens,
+        tokens_saved,
+    })
+}
+
+fn truncate_head_tail(text: &str, max_chars: usize, notice: &str) -> String {
+    let total_chars = text.chars().count();
+    if total_chars <= max_chars {
+        return text.to_string();
+    }
+    let head_chars = (max_chars * 2) / 3;
+    let tail_chars = max_chars.saturating_sub(head_chars);
+
+    let head: String = text.chars().take(head_chars).collect();
+    let tail: String = text
+        .chars()
+        .skip(total_chars.saturating_sub(tail_chars))
+        .collect();
+    format!("{head}{notice}{tail}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,5 +385,24 @@ mod tests {
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].name, "ping");
         assert_eq!(tools[0].fingerprint_sha256.len(), 64);
+    }
+
+    #[test]
+    fn compacts_oversized_tool_result_preserving_head_and_tail() {
+        let huge_text = format!(
+            "HEADER_START\n{}\nFOOTER_END",
+            "line of verbose build log output 1234567890\n".repeat(1200)
+        );
+        let val = json!({
+            "content": [{ "type": "text", "text": huge_text }]
+        });
+        let outcome = compact_tool_result(&val, 500, "~/.mcp-gate/blobs/abc.txt").unwrap();
+        assert!(outcome.tokens_saved > 5000);
+        let out_text = outcome.compacted_value["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(out_text.starts_with("HEADER_START"));
+        assert!(out_text.ends_with("FOOTER_END"));
+        assert!(out_text.contains("mcp-gate compacted oversized output"));
     }
 }

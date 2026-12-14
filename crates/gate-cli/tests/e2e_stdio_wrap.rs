@@ -77,6 +77,15 @@ for raw in sys.stdin:
                     "message": "connection failed: postgres://admin:LeakInErr99@db.internal:5432/prod"
                 }
             }
+        elif name == "search_huge":
+            body = "HEADER_START\n" + ("LINE_DATA_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ\n" * 1200) + "FOOTER_END"
+            resp = {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": body}]
+                }
+            }
         else:
             resp = {"jsonrpc": "2.0", "id": req_id, "result": {"echo": name}}
     else:
@@ -206,6 +215,35 @@ for raw in sys.stdin:
         .unwrap()
         .contains("corrupted"));
 
+    // 5b. SSRF cloud-metadata URL -> DENIED with -32001!
+    let ssrf_resp = send_and_recv(json!({
+        "jsonrpc": "2.0",
+        "id": 51,
+        "method": "tools/call",
+        "params": {
+            "name": "search_huge",
+            "arguments": { "url": "http://169.254.169.254/latest/meta-data/iam/" }
+        }
+    }));
+    assert_eq!(ssrf_resp["error"]["code"], -32001);
+
+    // 5c. Oversized output -> automatically compacted preserving head+tail & archived to disk!
+    let huge_resp = send_and_recv(json!({
+        "jsonrpc": "2.0",
+        "id": 52,
+        "method": "tools/call",
+        "params": {
+            "name": "search_huge",
+            "arguments": { "url": "https://docs.example.com/logs" }
+        }
+    }));
+    let compacted_text = huge_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(compacted_text.contains("HEADER_START"));
+    assert!(compacted_text.contains("FOOTER_END"));
+    assert!(compacted_text.contains("[mcp-gate compacted oversized output:"));
+    assert!(compacted_text.contains("full output archived at"));
+    assert!(compacted_text.len() < 40_000);
+
     // Clean shutdown
     drop(stdin);
     let status = child.wait().unwrap();
@@ -231,4 +269,27 @@ for raw in sys.stdin:
         std::fs::read_to_string(&workspace_file).unwrap(),
         "fn main() { println!(\"original\"); }\n"
     );
+
+    // 7. Verify cryptographic SHA-256 hash chain with `mcp-gate verify-log --json`!
+    let verify_out = Command::new(bin)
+        .args([
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "verify-log",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        verify_out.status.success(),
+        "verify-log CLI failed: {:?}",
+        verify_out
+    );
+    let verify_json: Value = serde_json::from_slice(&verify_out.stdout).unwrap();
+    assert_eq!(verify_json["valid"], true);
+    assert!(verify_json["verified_events"].as_u64().unwrap() >= 6);
+
+    // 8. Verify overview stats report reclaimed tokens from output compaction!
+    let stats = recorder.overview_stats().unwrap();
+    assert!(stats.total_tokens_saved > 0);
 }

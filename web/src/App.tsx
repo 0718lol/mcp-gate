@@ -285,11 +285,16 @@ export function App() {
         </div>
         <div className="kpi-card">
           <div className="kpi-label">
-            <BarChart3 size={13} /> Est. Tool Tokens
+            <BarChart3 size={13} /> Tool Tokens / Saved
           </div>
           <div className="kpi-value">
             {(overview?.total_est_tokens ?? 0).toLocaleString()}
           </div>
+          {(overview?.total_tokens_saved ?? 0) > 0 && (
+            <div className="mono" style={{ color: 'var(--ok)', fontSize: '0.74rem', marginTop: 2 }}>
+              −{(overview?.total_tokens_saved ?? 0).toLocaleString()} saved
+            </div>
+          )}
         </div>
       </section>
 
@@ -314,6 +319,9 @@ export function App() {
                     <span className="badge ask">{ap.server_name}</span>
                     {ap.loop_breaker_tripped && (
                       <span className="badge deny">Loop Breaker</span>
+                    )}
+                    {ap.taint_escalated && (
+                      <span className="badge deny">Lethal Trifecta</span>
                     )}
                   </div>
                   <span className="mono" style={{ color: 'var(--warn)', fontWeight: 700 }}>
@@ -484,6 +492,18 @@ export function App() {
                                     Reason: {ev.reason}
                                   </div>
                                 )}
+                                {ev.event_hash && (
+                                  <div
+                                    className="mono"
+                                    style={{
+                                      color: 'var(--ok)',
+                                      fontSize: '0.76rem',
+                                      marginBottom: 6,
+                                    }}
+                                  >
+                                    SHA-256 Chain Receipt: {ev.event_hash.slice(0, 20)}…
+                                  </div>
+                                )}
                                 <div className="mono" style={{ color: 'var(--muted)' }}>
                                   Redacted Arguments:
                                 </div>
@@ -521,7 +541,14 @@ export function App() {
                               </span>
                             )}
                           </td>
-                          <td className="mono">{ev.est_tokens.toLocaleString()}</td>
+                          <td className="mono">
+                            <div>{ev.est_tokens.toLocaleString()}</div>
+                            {(ev.tokens_saved ?? 0) > 0 && (
+                              <div style={{ color: 'var(--ok)', fontSize: '0.72rem' }}>
+                                −{(ev.tokens_saved ?? 0).toLocaleString()} saved
+                              </div>
+                            )}
+                          </td>
                           <td className="mono">{ev.latency_ms} ms</td>
                         </tr>
                       );

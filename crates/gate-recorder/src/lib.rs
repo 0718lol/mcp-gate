@@ -35,8 +35,24 @@ pub struct EventRecord {
     pub result_redacted_json: Option<String>,
     pub secrets_redacted_count: usize,
     pub est_tokens: usize,
+    #[serde(default)]
+    pub tokens_saved: usize,
     pub latency_ms: u64,
     pub created_at: i64,
+    #[serde(default)]
+    pub prev_hash: Option<String>,
+    #[serde(default)]
+    pub event_hash: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChainVerification {
+    pub valid: bool,
+    pub verified_events: usize,
+    pub legacy_unhashed_events: usize,
+    pub chain_head: Option<String>,
+    pub tampered_event_id: Option<String>,
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -100,6 +116,7 @@ pub struct OverviewStats {
     pub approved_count: u64,
     pub secrets_redacted: u64,
     pub total_est_tokens: u64,
+    pub total_tokens_saved: u64,
     pub pinned_tools: u64,
     pub flagged_tools: u64,
     pub snapshots_count: u64,
@@ -159,8 +176,11 @@ impl Recorder {
                 result_redacted_json TEXT,
                 secrets_redacted_count INTEGER NOT NULL DEFAULT 0,
                 est_tokens INTEGER NOT NULL DEFAULT 0,
+                tokens_saved INTEGER NOT NULL DEFAULT 0,
                 latency_ms INTEGER NOT NULL DEFAULT 0,
-                created_at INTEGER NOT NULL
+                created_at INTEGER NOT NULL,
+                prev_hash TEXT,
+                event_hash TEXT
             );
 
             CREATE INDEX IF NOT EXISTS idx_events_created_at ON events(created_at DESC);
@@ -196,8 +216,14 @@ impl Recorder {
             ",
         )?;
 
-        // Graceful schema migration for databases created by v0.1.0 before `pending_sha256` existed
+        // Graceful schema migrations for databases created by earlier v0.1.x versions
         let _ = conn.execute("ALTER TABLE tool_pins ADD COLUMN pending_sha256 TEXT", []);
+        let _ = conn.execute(
+            "ALTER TABLE events ADD COLUMN tokens_saved INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute("ALTER TABLE events ADD COLUMN prev_hash TEXT", []);
+        let _ = conn.execute("ALTER TABLE events ADD COLUMN event_hash TEXT", []);
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -237,13 +263,33 @@ impl Recorder {
     }
 
     pub fn record_event(&self, event: &EventRecord) -> Result<(), RecorderError> {
+        let mut cloned = event.clone();
+        self.record_event_chained(&mut cloned)
+    }
+
+    /// Persists an event linked to the SHA-256 tamper-evident audit chain and populates
+    /// `event.prev_hash` and `event.event_hash` in place for live WebSocket broadcasts.
+    pub fn record_event_chained(&self, event: &mut EventRecord) -> Result<(), RecorderError> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_hash: String = conn
+            .query_row(
+                "SELECT event_hash FROM events WHERE event_hash IS NOT NULL ORDER BY rowid DESC LIMIT 1",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .unwrap_or_else(|| "GENESIS".to_string());
+
+        let event_hash = compute_event_hash(&prev_hash, event);
+        event.prev_hash = Some(prev_hash.clone());
+        event.event_hash = Some(event_hash.clone());
+
         conn.execute(
             "INSERT OR REPLACE INTO events (
                 id, session_id, server_name, rpc_method, tool_name, decision, matched_rule,
                 reason, args_redacted_json, result_redacted_json, secrets_redacted_count,
-                est_tokens, latency_ms, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                est_tokens, tokens_saved, latency_ms, created_at, prev_hash, event_hash
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 event.id,
                 event.session_id,
@@ -257,11 +303,118 @@ impl Recorder {
                 event.result_redacted_json,
                 event.secrets_redacted_count as i64,
                 event.est_tokens as i64,
+                event.tokens_saved as i64,
                 event.latency_ms as i64,
                 event.created_at,
+                prev_hash,
+                event_hash,
             ],
         )?;
         Ok(())
+    }
+
+    /// Walks the SHA-256 hash chain across recorded events to verify no row was tampered with.
+    pub fn verify_audit_chain(&self) -> Result<ChainVerification, RecorderError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, server_name, rpc_method, tool_name, decision, matched_rule,
+                    reason, args_redacted_json, result_redacted_json, secrets_redacted_count,
+                    est_tokens, tokens_saved, latency_ms, created_at, prev_hash, event_hash
+             FROM events ORDER BY rowid ASC",
+        )?;
+
+        let rows = stmt.query_map([], |row| {
+            Ok(EventRecord {
+                id: row.get(0)?,
+                session_id: row.get(1)?,
+                server_name: row.get(2)?,
+                rpc_method: row.get(3)?,
+                tool_name: row.get(4)?,
+                decision: row.get(5)?,
+                matched_rule: row.get(6)?,
+                reason: row.get(7)?,
+                args_redacted_json: row.get(8)?,
+                result_redacted_json: row.get(9)?,
+                secrets_redacted_count: row.get::<_, i64>(10)? as usize,
+                est_tokens: row.get::<_, i64>(11)? as usize,
+                tokens_saved: row.get::<_, i64>(12)? as usize,
+                latency_ms: row.get::<_, i64>(13)? as u64,
+                created_at: row.get(14)?,
+                prev_hash: row.get(15)?,
+                event_hash: row.get(16)?,
+            })
+        })?;
+
+        let mut expected_prev = "GENESIS".to_string();
+        let mut verified = 0usize;
+        let mut legacy = 0usize;
+        let mut head: Option<String> = None;
+
+        for r in rows {
+            let ev = r?;
+            let (Some(stored_prev), Some(stored_hash)) =
+                (ev.prev_hash.as_deref(), ev.event_hash.as_deref())
+            else {
+                legacy += 1;
+                continue;
+            };
+
+            if stored_prev != expected_prev {
+                return Ok(ChainVerification {
+                    valid: false,
+                    verified_events: verified,
+                    legacy_unhashed_events: legacy,
+                    chain_head: head,
+                    tampered_event_id: Some(ev.id.clone()),
+                    detail: format!(
+                        "Hash chain break at event '{}': expected prev_hash {}.., found {}..",
+                        ev.id,
+                        &expected_prev[..expected_prev.len().min(12)],
+                        &stored_prev[..stored_prev.len().min(12)]
+                    ),
+                });
+            }
+
+            let recomputed = compute_event_hash(stored_prev, &ev);
+            if recomputed != stored_hash {
+                return Ok(ChainVerification {
+                    valid: false,
+                    verified_events: verified,
+                    legacy_unhashed_events: legacy,
+                    chain_head: head,
+                    tampered_event_id: Some(ev.id.clone()),
+                    detail: format!(
+                        "Digest mismatch at event '{}': row contents modified after recording.",
+                        ev.id
+                    ),
+                });
+            }
+
+            verified += 1;
+            expected_prev = stored_hash.to_string();
+            head = Some(stored_hash.to_string());
+        }
+
+        Ok(ChainVerification {
+            valid: true,
+            verified_events: verified,
+            legacy_unhashed_events: legacy,
+            chain_head: head,
+            tampered_event_id: None,
+            detail: format!("Verified {verified} hash-chained audit event(s) with zero tampering."),
+        })
+    }
+
+    /// Archives a full redacted tool output to `~/.mcp-gate/blobs/<sha256>.txt` prior to compaction.
+    pub fn archive_output_text(&self, text: &str) -> Result<PathBuf, RecorderError> {
+        let mut hasher = Sha256::new();
+        hasher.update(text.as_bytes());
+        let sha = hex::encode(hasher.finalize());
+        let path = self.blobs_dir.join(format!("{sha}.txt"));
+        if !path.exists() {
+            fs::write(&path, text.as_bytes())?;
+        }
+        Ok(path)
     }
 
     pub fn list_events(
@@ -274,7 +427,7 @@ impl Recorder {
         let mut sql = String::from(
             "SELECT id, session_id, server_name, rpc_method, tool_name, decision, matched_rule,
                     reason, args_redacted_json, result_redacted_json, secrets_redacted_count,
-                    est_tokens, latency_ms, created_at
+                    est_tokens, tokens_saved, latency_ms, created_at, prev_hash, event_hash
              FROM events WHERE 1=1",
         );
 
@@ -317,8 +470,11 @@ impl Recorder {
                 result_redacted_json: row.get(9)?,
                 secrets_redacted_count: row.get::<_, i64>(10)? as usize,
                 est_tokens: row.get::<_, i64>(11)? as usize,
-                latency_ms: row.get::<_, i64>(12)? as u64,
-                created_at: row.get(13)?,
+                tokens_saved: row.get::<_, i64>(12)? as usize,
+                latency_ms: row.get::<_, i64>(13)? as u64,
+                created_at: row.get(14)?,
+                prev_hash: row.get(15)?,
+                event_hash: row.get(16)?,
             })
         })?;
 
@@ -666,19 +822,37 @@ impl Recorder {
     pub fn overview_stats(&self) -> Result<OverviewStats, RecorderError> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
 
-        let (total_events, allowed_count, denied_count, approved_count, secrets_redacted, total_est_tokens): (i64, i64, i64, i64, i64, i64) =
-            conn.query_row(
-                "SELECT
+        let (
+            total_events,
+            allowed_count,
+            denied_count,
+            approved_count,
+            secrets_redacted,
+            total_est_tokens,
+            total_tokens_saved,
+        ): (i64, i64, i64, i64, i64, i64, i64) = conn.query_row(
+            "SELECT
                     COUNT(*),
                     COALESCE(SUM(CASE WHEN decision = 'allow' THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN decision IN ('deny', 'timeout', 'blocked_poisoning') THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN decision = 'approved' THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(secrets_redacted_count), 0),
-                    COALESCE(SUM(est_tokens), 0)
+                    COALESCE(SUM(est_tokens), 0),
+                    COALESCE(SUM(tokens_saved), 0)
                  FROM events",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
-            )?;
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            },
+        )?;
 
         let (pinned_tools, flagged_tools): (i64, i64) = conn.query_row(
             "SELECT COUNT(*), COALESCE(SUM(CASE WHEN status != 'trusted' THEN 1 ELSE 0 END), 0) FROM tool_pins",
@@ -717,6 +891,7 @@ impl Recorder {
             approved_count: approved_count as u64,
             secrets_redacted: secrets_redacted as u64,
             total_est_tokens: total_est_tokens as u64,
+            total_tokens_saved: total_tokens_saved as u64,
             pinned_tools: pinned_tools as u64,
             flagged_tools: flagged_tools as u64,
             snapshots_count: snapshots_count as u64,
@@ -753,6 +928,38 @@ impl Recorder {
         }
         std::str::from_utf8(&bytes[..end]).ok().map(String::from)
     }
+}
+
+fn compute_event_hash(prev_hash: &str, ev: &EventRecord) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(prev_hash.as_bytes());
+    hasher.update(b"|");
+    hasher.update(ev.id.as_bytes());
+    hasher.update(b"|");
+    hasher.update(ev.session_id.as_bytes());
+    hasher.update(b"|");
+    hasher.update(ev.server_name.as_bytes());
+    hasher.update(b"|");
+    hasher.update(ev.rpc_method.as_bytes());
+    hasher.update(b"|");
+    hasher.update(ev.tool_name.as_deref().unwrap_or("").as_bytes());
+    hasher.update(b"|");
+    hasher.update(ev.decision.as_bytes());
+    hasher.update(b"|");
+    hasher.update(ev.matched_rule.as_bytes());
+    hasher.update(b"|");
+    hasher.update(ev.args_redacted_json.as_bytes());
+    hasher.update(b"|");
+    hasher.update(ev.result_redacted_json.as_deref().unwrap_or("").as_bytes());
+    hasher.update(b"|");
+    hasher.update(ev.secrets_redacted_count.to_string().as_bytes());
+    hasher.update(b"|");
+    hasher.update(ev.est_tokens.to_string().as_bytes());
+    hasher.update(b"|");
+    hasher.update(ev.tokens_saved.to_string().as_bytes());
+    hasher.update(b"|");
+    hasher.update(ev.created_at.to_string().as_bytes());
+    hex::encode(hasher.finalize())
 }
 
 #[cfg(test)]
@@ -850,5 +1057,52 @@ mod tests {
         let sha = recorder.write_blob(content.as_bytes()).unwrap();
         let preview = recorder.read_blob_preview(&sha, 10).unwrap();
         assert_eq!(preview, "中中中");
+    }
+
+    #[test]
+    fn hash_chain_verifies_valid_events_and_catches_tampering() {
+        let dir = tempfile::tempdir().unwrap();
+        let recorder = Recorder::open(dir.path()).unwrap();
+
+        let make_ev = |id: &str, decision: &str| EventRecord {
+            id: id.into(),
+            session_id: "sess-1".into(),
+            server_name: "fs".into(),
+            rpc_method: "tools/call".into(),
+            tool_name: Some("read_file".into()),
+            decision: decision.into(),
+            matched_rule: "allow-read-only".into(),
+            reason: None,
+            args_redacted_json: r#"{"path":"a.rs"}"#.into(),
+            result_redacted_json: Some(r#"{"ok":true}"#.into()),
+            secrets_redacted_count: 0,
+            est_tokens: 42,
+            tokens_saved: 0,
+            latency_ms: 1,
+            created_at: 1_700_000_000_000,
+            prev_hash: None,
+            event_hash: None,
+        };
+
+        recorder.record_event(&make_ev("evt-1", "allow")).unwrap();
+        recorder.record_event(&make_ev("evt-2", "deny")).unwrap();
+
+        let ok = recorder.verify_audit_chain().unwrap();
+        assert!(ok.valid);
+        assert_eq!(ok.verified_events, 2);
+        assert!(ok.chain_head.is_some());
+
+        // Directly tamper with row in SQLite (changing 'deny' -> 'allow')
+        {
+            let conn = recorder.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE events SET decision = 'allow' WHERE id = 'evt-2'",
+                [],
+            )
+            .unwrap();
+        }
+        let tampered = recorder.verify_audit_chain().unwrap();
+        assert!(!tampered.valid);
+        assert_eq!(tampered.tampered_event_id.as_deref(), Some("evt-2"));
     }
 }

@@ -2,7 +2,12 @@ use std::process::{Command, Stdio};
 
 /// Sends a best-effort, non-blocking native OS desktop notification when an Agent
 /// triggers an interactive `ask` approval. Uses safe argument passing (zero shell/script injection).
-pub fn send_approval_notification(server_name: &str, tool_name: &str, loop_breaker: bool) {
+pub fn send_approval_notification(
+    server_name: &str,
+    tool_name: &str,
+    loop_breaker: bool,
+    taint_escalated: bool,
+) {
     if std::env::var("MCP_GATE_NO_NOTIFY")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false)
@@ -10,7 +15,9 @@ pub fn send_approval_notification(server_name: &str, tool_name: &str, loop_break
         return;
     }
 
-    let title = if loop_breaker {
+    let title = if taint_escalated {
+        "mcp-gate · Lethal Trifecta Alert"
+    } else if loop_breaker {
         "mcp-gate · Loop Breaker Tripped"
     } else {
         "mcp-gate · Approval Required"

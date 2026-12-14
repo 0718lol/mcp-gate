@@ -7,10 +7,20 @@ preset: audit-only
 security:
   tool_pinning: warn
   prompt_injection_scan: warn
+  ssrf_guard:
+    enabled: false
+    block_private_ips: true
+    blocked_domains: []
+  taint_tracking:
+    enabled: false
   redact_secrets:
     outbound: true
     inbound: true
     custom_patterns: []
+
+output_guard:
+  enabled: false
+  max_result_tokens: 12000
 
 loop_breaker:
   enabled: false

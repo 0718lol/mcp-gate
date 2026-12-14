@@ -2,6 +2,17 @@
 
 All notable changes to `mcp-gate` are documented in this file.
 
+## [0.2.0] - 2026-12-14
+
+### Added
+- **Shared Local Control Plane (`control-plane.json` auto-attach)**: Multiple `mcp-gate wrap` and `mcp-gate proxy` instances launched by Claude Desktop, Cursor, Claude Code, or Windsurf now automatically discover and attach to a single primary local console (e.g. `127.0.0.1:7474`) with `0600` token persistence. Live events and cross-process human approvals all funnel into one browser tab instead of spawning N random ports (pass `--standalone-ui` to opt out).
+- **Zero-Docker OS-Level Child Process Sandbox (`--sandbox`)**: Confine wrapped upstream MCP server binaries at the OS kernel level using native macOS `/usr/bin/sandbox-exec` (Seatbelt) and Linux `bwrap` (Bubblewrap). Restricts filesystem writes to `--sandbox-allow-dir` (defaulting to current working directory), blocks access to host credential stores (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.mcp-gate`, `.env*`, Keychains), and supports `--sandbox-no-network`.
+- **Session Taint Tracking ("Lethal Trifecta" Defense)**: Tracks per-session exposure to private data (local reads, DB queries, or redacted secret outputs) and untrusted external content (web fetch/search/email/issues). When both are present in the same session, any subsequent egress or shell tool call automatically escalates from `allow` to interactive human approval (`ask`) with a `Lethal Trifecta` alert badge (and cannot be bypassed by session-allow caching).
+- **URL SSRF Guard (`security.ssrf_guard`)**: Recursively inspects URL arguments to block AWS/GCP/Alibaba/Azure cloud metadata endpoints (`169.254.169.254`, `metadata.google.internal`, `100.100.100.200`, `fd00:ec2::254`), loopback, RFC1918/link-local/ULA subnets, decimal/hex obfuscated IPv4 literals (e.g. `2130706433`, `0x7f000001`), and configurable `blocked_domains`.
+- **Tamper-Evident SHA-256 Hash-Chained Audit Log (`mcp-gate verify-log`)**: Every Flight Recorder event links to `prev_hash` (`GENESIS` -> `SHA-256`), with automatic `ALTER TABLE` migration for `v0.1.x` databases, console receipt badges, and offline cryptographic verification (`mcp-gate verify-log [--json]`).
+- **Output Token Budget & Smart Compaction (`output_guard`)**: Automatically compacts oversized MCP tool responses exceeding `max_result_tokens` (preserving UTF-8 char-safe head + tail context), archives the full redacted output to `~/.mcp-gate/blobs/<sha256>.txt`, and tracks reclaimed `tokens_saved` across CLI `stats` and the embedded Web Console.
+- **Upgraded 8-Step Interactive Demo (`mcp-gate demo`)**: Now demonstrates SSRF cloud-metadata blocking, 58 KB oversized log compaction, and live Lethal Trifecta escalation in addition to secret redaction, `.env` traversal blocking, tool poisoning, and 1-click rollback.
+
 ## [0.1.1] - 2026-12-11
 
 ### Security & Bug Fixes

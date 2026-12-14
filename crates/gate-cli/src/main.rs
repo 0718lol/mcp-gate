@@ -4,6 +4,7 @@ mod http_proxy;
 mod init;
 mod notify;
 mod pipeline;
+mod sandbox;
 mod scan;
 mod wrap;
 
@@ -12,11 +13,12 @@ use clap::{Parser, Subcommand};
 use gate_policy::{PolicyConfig, PolicyEngine};
 use gate_recorder::Recorder;
 use gate_redact::SecretRedactor;
-use gate_server::{spawn_ui_server, GateHub};
+use gate_server::{attach_or_spawn_ui_server, spawn_ui_server, GateHub};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::pipeline::GatePipeline;
+use crate::sandbox::SandboxConfig;
 
 #[derive(Parser)]
 #[command(
@@ -57,6 +59,22 @@ enum Commands {
         #[arg(long)]
         no_ui: bool,
 
+        /// Force a dedicated UI server instead of attaching to the shared local control plane
+        #[arg(long)]
+        standalone_ui: bool,
+
+        /// Run upstream MCP server inside a zero-Docker OS sandbox (macOS Seatbelt / Linux Bubblewrap)
+        #[arg(long)]
+        sandbox: bool,
+
+        /// Writable workspace directory allowed inside --sandbox (repeatable; defaults to current dir)
+        #[arg(long = "sandbox-allow-dir")]
+        sandbox_allow_dir: Vec<PathBuf>,
+
+        /// Disable outbound IP networking inside --sandbox
+        #[arg(long)]
+        sandbox_no_network: bool,
+
         /// Upstream MCP server command and arguments (after `--`)
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
@@ -87,6 +105,10 @@ enum Commands {
         /// Local UI port
         #[arg(long, default_value_t = 7474)]
         ui_port: u16,
+
+        /// Force a dedicated UI server instead of attaching to the shared local control plane
+        #[arg(long)]
+        standalone_ui: bool,
     },
 
     /// Launch the interactive 15-second security demo (no API keys required)
@@ -193,6 +215,13 @@ enum Commands {
         #[arg(long, default_value_t = 5000)]
         iterations: usize,
     },
+
+    /// Verify the cryptographic SHA-256 hash chain of the Flight Recorder audit log
+    VerifyLog {
+        /// Output machine-readable JSON verification report
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn load_policy(config: Option<&PathBuf>, preset: &str) -> Result<PolicyConfig> {
@@ -224,6 +253,10 @@ async fn main() -> Result<()> {
             server_name,
             ui_port,
             no_ui,
+            standalone_ui,
+            sandbox,
+            sandbox_allow_dir,
+            sandbox_no_network,
             command,
         } => {
             let policy_cfg = load_policy(config.as_ref(), &preset)?;
@@ -232,12 +265,28 @@ async fn main() -> Result<()> {
             )?);
             let policy = Arc::new(PolicyEngine::new(policy_cfg)?);
             let recorder = Recorder::open(&data_dir)?;
-            let hub = GateHub::new();
 
-            if !no_ui {
+            // Keep `_ui_guard` alive until `run_stdio_wrap` finishes so primary control-plane.json stays registered
+            let (hub, _ui_guard) = if no_ui {
+                (GateHub::new(), None)
+            } else if standalone_ui {
+                let hub = GateHub::new();
                 let ui = spawn_ui_server(ui_port, recorder.clone(), hub.clone()).await?;
-                eprintln!("[mcp-gate] Console: {}", ui.dashboard_url);
-            }
+                eprintln!("[mcp-gate] Console (standalone): {}", ui.dashboard_url);
+                (hub, Some(gate_server::ControlPlaneAttachment::Primary(ui)))
+            } else {
+                let (hub, att) =
+                    attach_or_spawn_ui_server(&data_dir, ui_port, recorder.clone()).await?;
+                if att.is_attached() {
+                    eprintln!(
+                        "[mcp-gate] Attached to shared Console: {}",
+                        att.dashboard_url()
+                    );
+                } else {
+                    eprintln!("[mcp-gate] Console: {}", att.dashboard_url());
+                }
+                (hub, Some(att))
+            };
 
             let cmd = command[0].clone();
             let args = command[1..].to_vec();
@@ -249,10 +298,22 @@ async fn main() -> Result<()> {
                     .to_string()
             });
 
+            if sandbox {
+                eprintln!(
+                    "[mcp-gate] OS Sandbox enabled for '{derived_name}' (no_network={sandbox_no_network})"
+                );
+            }
+
+            let sandbox_cfg = SandboxConfig {
+                enabled: sandbox,
+                allow_dirs: sandbox_allow_dir,
+                no_network: sandbox_no_network,
+            };
+
             let session_id = recorder.start_session("mcp-client", &derived_name, "stdio")?;
             let pipeline =
                 GatePipeline::new(derived_name, session_id, policy, redactor, recorder, hub);
-            wrap::run_stdio_wrap(pipeline, cmd, args).await?;
+            wrap::run_stdio_wrap(pipeline, cmd, args, sandbox_cfg).await?;
         }
 
         Commands::Proxy {
@@ -262,6 +323,7 @@ async fn main() -> Result<()> {
             preset,
             server_name,
             ui_port,
+            standalone_ui,
         } => {
             let policy_cfg = load_policy(config.as_ref(), &preset)?;
             let redactor = Arc::new(SecretRedactor::new(
@@ -269,10 +331,25 @@ async fn main() -> Result<()> {
             )?);
             let policy = Arc::new(PolicyEngine::new(policy_cfg)?);
             let recorder = Recorder::open(&data_dir)?;
-            let hub = GateHub::new();
 
-            let ui = spawn_ui_server(ui_port, recorder.clone(), hub.clone()).await?;
-            eprintln!("[mcp-gate] Console: {}", ui.dashboard_url);
+            let (hub, _ui_guard) = if standalone_ui {
+                let hub = GateHub::new();
+                let ui = spawn_ui_server(ui_port, recorder.clone(), hub.clone()).await?;
+                eprintln!("[mcp-gate] Console (standalone): {}", ui.dashboard_url);
+                (hub, gate_server::ControlPlaneAttachment::Primary(ui))
+            } else {
+                let (hub, att) =
+                    attach_or_spawn_ui_server(&data_dir, ui_port, recorder.clone()).await?;
+                if att.is_attached() {
+                    eprintln!(
+                        "[mcp-gate] Attached to shared Console: {}",
+                        att.dashboard_url()
+                    );
+                } else {
+                    eprintln!("[mcp-gate] Console: {}", att.dashboard_url());
+                }
+                (hub, att)
+            };
 
             let session_id = recorder.start_session("http-client", &server_name, "http")?;
             let pipeline =
@@ -287,12 +364,25 @@ async fn main() -> Result<()> {
 
         Commands::Ui { port } => {
             let recorder = Recorder::open(&data_dir)?;
-            let hub = GateHub::new();
-            let ui = spawn_ui_server(port, recorder, hub).await?;
-            eprintln!("[mcp-gate] Flight Recorder Console: {}", ui.dashboard_url);
-            eprintln!("[mcp-gate] Data directory: {}", data_dir.display());
-            eprintln!("[mcp-gate] Press Ctrl+C to stop.");
-            tokio::signal::ctrl_c().await?;
+            let (_hub, att) = attach_or_spawn_ui_server(&data_dir, port, recorder).await?;
+            if att.is_attached() {
+                eprintln!(
+                    "[mcp-gate] Shared Console is already running at: {}",
+                    att.dashboard_url()
+                );
+                eprintln!(
+                    "[mcp-gate] Open that URL in your browser (all wrapped servers share it)."
+                );
+            } else {
+                eprintln!(
+                    "[mcp-gate] Flight Recorder Console: {}",
+                    att.dashboard_url()
+                );
+                eprintln!("[mcp-gate] Data directory: {}", data_dir.display());
+                eprintln!("[mcp-gate] Shared control plane active — future `mcp-gate wrap` servers will attach here automatically.");
+                eprintln!("[mcp-gate] Press Ctrl+C to stop.");
+                tokio::signal::ctrl_c().await?;
+            }
         }
 
         Commands::Init {
@@ -351,6 +441,7 @@ async fn main() -> Result<()> {
             );
             println!("Snapshots captured      : {}", stats.snapshots_count);
             println!("Estimated tool tokens   : {}", stats.total_est_tokens);
+            println!("Tokens saved (compacted): {}", stats.total_tokens_saved);
             if !stats.top_token_tools.is_empty() {
                 println!("\nTop Context-Bloat Tools:");
                 for t in stats.top_token_tools {
@@ -375,11 +466,12 @@ async fn main() -> Result<()> {
             let events = recorder.list_events(limit, None, None)?;
             let mut rendered = String::new();
             if format.eq_ignore_ascii_case("csv") {
-                rendered.push_str("id,created_at,server_name,rpc_method,tool_name,decision,matched_rule,secrets_redacted,est_tokens,latency_ms\n");
+                rendered.push_str("id,created_at,server_name,rpc_method,tool_name,decision,matched_rule,secrets_redacted,est_tokens,tokens_saved,latency_ms,event_hash\n");
                 for ev in &events {
                     let tool = ev.tool_name.as_deref().unwrap_or("");
+                    let hash = ev.event_hash.as_deref().unwrap_or("");
                     rendered.push_str(&format!(
-                        "{},{},{},{},{},{},{},{},{},{}\n",
+                        "{},{},{},{},{},{},{},{},{},{},{},{}\n",
                         csv_escape(&ev.id),
                         ev.created_at,
                         csv_escape(&ev.server_name),
@@ -389,7 +481,9 @@ async fn main() -> Result<()> {
                         csv_escape(&ev.matched_rule),
                         ev.secrets_redacted_count,
                         ev.est_tokens,
-                        ev.latency_ms
+                        ev.tokens_saved,
+                        ev.latency_ms,
+                        csv_escape(hash),
                     ));
                 }
             } else {
@@ -408,6 +502,38 @@ async fn main() -> Result<()> {
 
         Commands::Bench { iterations } => {
             bench::run_bench(iterations)?;
+        }
+
+        Commands::VerifyLog { json } => {
+            let recorder = Recorder::open(&data_dir)?;
+            let report = recorder.verify_audit_chain()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("mcp-gate Audit Chain Verification");
+                println!("---------------------------------");
+                println!(
+                    "Status                  : {}",
+                    if report.valid { "VALID" } else { "TAMPERED" }
+                );
+                println!("Verified chained events : {}", report.verified_events);
+                if report.legacy_unhashed_events > 0 {
+                    println!(
+                        "Legacy v0.1 events      : {}",
+                        report.legacy_unhashed_events
+                    );
+                }
+                if let Some(ref head) = report.chain_head {
+                    println!("Chain head (SHA-256)    : {head}");
+                }
+                if let Some(ref bad_id) = report.tampered_event_id {
+                    println!("First tampered event ID : {bad_id}");
+                }
+                println!("Detail                  : {}", report.detail);
+            }
+            if !report.valid {
+                std::process::exit(2);
+            }
         }
     }
 

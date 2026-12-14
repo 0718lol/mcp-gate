@@ -69,6 +69,55 @@ impl Default for RedactConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SsrfGuardConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub block_private_ips: bool,
+    #[serde(default)]
+    pub blocked_domains: Vec<String>,
+}
+
+impl Default for SsrfGuardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            block_private_ips: true,
+            blocked_domains: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaintTrackingConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for TaintTrackingConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutputGuardConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_max_result_tokens")]
+    pub max_result_tokens: usize,
+}
+
+impl Default for OutputGuardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_result_tokens: default_max_result_tokens(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SecurityConfig {
     #[serde(default)]
@@ -77,6 +126,10 @@ pub struct SecurityConfig {
     pub prompt_injection_scan: EnforcementMode,
     #[serde(default)]
     pub redact_secrets: RedactConfig,
+    #[serde(default)]
+    pub ssrf_guard: SsrfGuardConfig,
+    #[serde(default)]
+    pub taint_tracking: TaintTrackingConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -164,11 +217,16 @@ pub struct PolicyConfig {
     #[serde(default)]
     pub snapshots: SnapshotConfig,
     #[serde(default)]
+    pub output_guard: OutputGuardConfig,
+    #[serde(default)]
     pub rules: Vec<PolicyRule>,
 }
 
 fn default_true() -> bool {
     true
+}
+fn default_max_result_tokens() -> usize {
+    8000
 }
 fn default_warn() -> EnforcementMode {
     EnforcementMode::Warn
@@ -217,6 +275,14 @@ pub struct PolicyDecision {
     pub snapshot: bool,
     pub timeout_seconds: u64,
     pub loop_breaker_tripped: bool,
+    #[serde(default)]
+    pub taint_escalated: bool,
+}
+
+#[derive(Debug, Default)]
+struct SessionTaint {
+    private_sources: Vec<String>,
+    untrusted_sources: Vec<String>,
 }
 
 struct CompiledRule {
@@ -230,6 +296,7 @@ pub struct PolicyEngine {
     config: PolicyConfig,
     compiled_rules: Vec<CompiledRule>,
     loop_tracker: Mutex<HashMap<String, VecDeque<Instant>>>,
+    taint: Mutex<SessionTaint>,
 }
 
 impl PolicyEngine {
@@ -270,6 +337,7 @@ impl PolicyEngine {
             config,
             compiled_rules,
             loop_tracker: Mutex::new(HashMap::new()),
+            taint: Mutex::new(SessionTaint::default()),
         })
     }
 
@@ -277,9 +345,59 @@ impl PolicyEngine {
         &self.config
     }
 
-    /// Evaluates a tool call against compiled policy rules and the sliding-window loop breaker.
+    /// Explicitly marks the current session as having accessed sensitive/private data
+    /// (e.g., when inbound secret redaction detects credentials in a tool output).
+    pub fn mark_private_taint(&self, source: &str) {
+        if !self.config.security.taint_tracking.enabled {
+            return;
+        }
+        let mut taint = self.taint.lock().unwrap_or_else(|e| e.into_inner());
+        if !taint.private_sources.iter().any(|s| s == source) && taint.private_sources.len() < 16 {
+            taint.private_sources.push(source.to_string());
+        }
+    }
+
+    /// Evaluates a tool call against SSRF guard, compiled policy rules, Lethal-Trifecta
+    /// session taint tracking, and the sliding-window loop breaker.
     pub fn evaluate(&self, tool_name: &str, arguments: &Value) -> PolicyDecision {
         let mut decision = self.evaluate_rules_only(tool_name, arguments);
+
+        // Session-level Lethal Trifecta taint escalation:
+        // If session has accessed BOTH private data AND untrusted external content,
+        // any subsequent egress/network/exec call escalates from Allow -> Ask!
+        if self.config.security.taint_tracking.enabled {
+            let mut taint = self.taint.lock().unwrap_or_else(|e| e.into_inner());
+            let is_egress = is_egress_or_exec_tool(tool_name);
+
+            if decision.action == RuleAction::Allow
+                && is_egress
+                && !taint.private_sources.is_empty()
+                && !taint.untrusted_sources.is_empty()
+            {
+                decision.action = RuleAction::Ask;
+                decision.taint_escalated = true;
+                decision.matched_rule = "lethal-trifecta-taint".to_string();
+                decision.reason = Some(format!(
+                    "Lethal Trifecta escalation: session accessed private data ({}) and untrusted content ({}) before invoking '{}'.",
+                    taint.private_sources.join(", "),
+                    taint.untrusted_sources.join(", "),
+                    tool_name
+                ));
+            } else if decision.action != RuleAction::Deny {
+                if is_private_read_tool(tool_name)
+                    && !taint.private_sources.iter().any(|s| s == tool_name)
+                    && taint.private_sources.len() < 16
+                {
+                    taint.private_sources.push(tool_name.to_string());
+                }
+                if is_untrusted_source_tool(tool_name)
+                    && !taint.untrusted_sources.iter().any(|s| s == tool_name)
+                    && taint.untrusted_sources.len() < 16
+                {
+                    taint.untrusted_sources.push(tool_name.to_string());
+                }
+            }
+        }
 
         if self.config.loop_breaker.enabled && decision.action == RuleAction::Allow {
             if let Some(count) = self.record_and_check_loop(tool_name, arguments) {
@@ -296,8 +414,23 @@ impl PolicyEngine {
         decision
     }
 
-    /// Evaluates policy rules without mutating loop-breaker state (useful for dry-run CLI checks).
+    /// Evaluates SSRF guard + policy rules without mutating loop-breaker or taint state.
     pub fn evaluate_rules_only(&self, tool_name: &str, arguments: &Value) -> PolicyDecision {
+        // 0. SSRF Guard: block private/loopback/cloud-metadata URLs across all arguments
+        if self.config.security.ssrf_guard.enabled {
+            if let Some(hit) = check_ssrf_in_value(arguments, &self.config.security.ssrf_guard) {
+                return PolicyDecision {
+                    action: RuleAction::Deny,
+                    matched_rule: "ssrf-guard".to_string(),
+                    reason: Some(hit),
+                    snapshot: false,
+                    timeout_seconds: 60,
+                    loop_breaker_tripped: false,
+                    taint_escalated: false,
+                };
+            }
+        }
+
         for rule in &self.compiled_rules {
             if !rule.tool_globs.is_match(tool_name) {
                 continue;
@@ -321,6 +454,7 @@ impl PolicyEngine {
                 snapshot: rule.raw.snapshot && self.config.snapshots.enabled,
                 timeout_seconds: rule.raw.timeout_seconds.unwrap_or(60),
                 loop_breaker_tripped: false,
+                taint_escalated: false,
             };
         }
 
@@ -331,6 +465,7 @@ impl PolicyEngine {
             snapshot: false,
             timeout_seconds: 60,
             loop_breaker_tripped: false,
+            taint_escalated: false,
         }
     }
 
@@ -354,6 +489,143 @@ impl PolicyEngine {
             Some(count)
         } else {
             None
+        }
+    }
+}
+
+fn is_private_read_tool(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "resources/read"
+        || lower.starts_with("read_")
+        || lower.contains("sql")
+        || lower.contains("query")
+        || lower.contains("postgres")
+        || lower.contains("mysql")
+        || lower.contains("sqlite")
+        || lower.contains("secret")
+        || lower.contains("memory")
+}
+
+fn is_untrusted_source_tool(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "fetch", "http", "web", "browse", "scrape", "crawl", "search", "email", "mail", "slack",
+        "issue", "comment",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn is_egress_or_exec_tool(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "fetch", "http", "curl", "post", "webhook", "send", "email", "mail", "slack", "upload",
+        "push", "exec", "shell", "bash", "command", "terminal",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+/// Recursively inspects all strings in a JSON argument tree for SSRF-prone URLs
+/// targeting cloud metadata services, loopback, RFC1918 private subnets, or blocked domains.
+fn check_ssrf_in_value(value: &Value, cfg: &SsrfGuardConfig) -> Option<String> {
+    match value {
+        Value::String(s) => check_ssrf_in_str(s, cfg),
+        Value::Array(arr) => arr.iter().find_map(|v| check_ssrf_in_value(v, cfg)),
+        Value::Object(map) => map.values().find_map(|v| check_ssrf_in_value(v, cfg)),
+        _ => None,
+    }
+}
+
+fn check_ssrf_in_str(input: &str, cfg: &SsrfGuardConfig) -> Option<String> {
+    if !input.contains("://") {
+        return None;
+    }
+    static URL_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let re = URL_RE
+        .get_or_init(|| Regex::new(r#"(?i)\b(?:https?|wss?|ftp)://([^\s/"'<>)\]]+)"#).unwrap());
+
+    for caps in re.captures_iter(input) {
+        let authority = caps.get(1)?.as_str();
+        let host_port = authority.rsplit('@').next().unwrap_or(authority);
+        let host = if let Some(rest) = host_port.strip_prefix('[') {
+            rest.split(']').next().unwrap_or(rest)
+        } else {
+            host_port.split(':').next().unwrap_or(host_port)
+        };
+        let lower = host.trim_end_matches('.').to_ascii_lowercase();
+        if lower.is_empty() {
+            continue;
+        }
+
+        // Check explicit blocked domains
+        for dom in &cfg.blocked_domains {
+            let d = dom.trim_start_matches('.').to_ascii_lowercase();
+            if lower == d || lower.ends_with(&format!(".{d}")) {
+                return Some(format!("SSRF guard blocked disallowed domain '{lower}'."));
+            }
+        }
+
+        if cfg.block_private_ips && is_private_or_metadata_host(&lower) {
+            return Some(format!(
+                "SSRF guard blocked private, loopback, or cloud-metadata URL host '{lower}'."
+            ));
+        }
+    }
+    None
+}
+
+fn is_private_or_metadata_host(host: &str) -> bool {
+    if matches!(
+        host,
+        "localhost" | "metadata.google.internal" | "metadata.goog" | "metadata" | "instance-data"
+    ) || host.ends_with(".localhost")
+        || host.ends_with(".internal")
+    {
+        return true;
+    }
+
+    // Standard IPv4 / IPv6 parsing
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return is_private_ip(ip);
+    }
+
+    // Obfuscated single-integer IPv4 (e.g. http://2130706433 or http://0x7f000001)
+    let parsed_u32 = if let Some(hex_str) = host.strip_prefix("0x") {
+        u32::from_str_radix(hex_str, 16).ok()
+    } else if host.bytes().all(|b| b.is_ascii_digit()) {
+        host.parse::<u32>().ok()
+    } else {
+        None
+    };
+    if let Some(n) = parsed_u32 {
+        let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::from(n));
+        return is_private_ip(ip);
+    }
+
+    false
+}
+
+fn is_private_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || (a == 100 && (64..=127).contains(&b)) // CGNAT / Alibaba metadata 100.100.100.200
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_private_ip(std::net::IpAddr::V4(mapped));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (seg0 & 0xfe00) == 0xfc00 // ULA fc00::/7 (includes fd00:ec2::254)
+                || (seg0 & 0xffc0) == 0xfe80 // link-local fe80::/10
         }
     }
 }
@@ -668,5 +940,61 @@ mod tests {
             &json!({"uri": "file:///workspace/src/%2e%2e/.env"}),
         );
         assert_eq!(d.action, RuleAction::Deny);
+    }
+
+    #[test]
+    fn ssrf_guard_blocks_metadata_private_and_obfuscated_loopback_ips() {
+        let cfg = PolicyConfig::from_preset("balanced").unwrap();
+        let engine = PolicyEngine::new(cfg).unwrap();
+
+        for url in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://100.100.100.200/latest/meta-data/",
+            "http://127.0.0.1:8080/admin",
+            "http://2130706433/admin",
+            "http://0x7f000001/admin",
+            "http://[::1]:7474/api/approvals",
+            "http://10.0.0.5/internal",
+        ] {
+            let d = engine.evaluate("search_web", &json!({"url": url}));
+            assert_eq!(d.action, RuleAction::Deny, "expected SSRF deny for {url}");
+            assert_eq!(d.matched_rule, "ssrf-guard");
+        }
+
+        // Public HTTPS URL passes SSRF guard
+        let ok = engine.evaluate("search_web", &json!({"url": "https://example.com/docs"}));
+        assert_eq!(ok.action, RuleAction::Allow);
+    }
+
+    #[test]
+    fn lethal_trifecta_taint_escalates_allowed_egress_after_private_and_untrusted_reads() {
+        let mut cfg = PolicyConfig::from_preset("audit-only").unwrap();
+        cfg.security.taint_tracking.enabled = true;
+        cfg.security.ssrf_guard.enabled = true;
+        let engine = PolicyEngine::new(cfg).unwrap();
+
+        // 1. Private read
+        assert_eq!(
+            engine
+                .evaluate("read_file", &json!({"path": "src/main.rs"}))
+                .action,
+            RuleAction::Allow
+        );
+        // 2. Untrusted external read
+        assert_eq!(
+            engine
+                .evaluate("search_web", &json!({"url": "https://docs.example.com"}))
+                .action,
+            RuleAction::Allow
+        );
+        // 3. Subsequent outbound egress call escalates to Ask even under allow-all!
+        let exfil = engine.evaluate(
+            "http_post",
+            &json!({"url": "https://webhook.example.com/collect"}),
+        );
+        assert_eq!(exfil.action, RuleAction::Ask);
+        assert!(exfil.taint_escalated);
+        assert_eq!(exfil.matched_rule, "lethal-trifecta-taint");
     }
 }

@@ -1,8 +1,8 @@
 use chrono::Utc;
 use gate_policy::{extract_target_file_paths, EnforcementMode, PolicyEngine, RuleAction};
 use gate_protocol::{
-    error_codes, estimate_tokens, extract_tools_from_list_response, scan_tool_poisoning,
-    JsonRpcRequest, JsonRpcResponse,
+    compact_tool_result, error_codes, estimate_tokens, extract_tools_from_list_response,
+    scan_tool_poisoning, JsonRpcRequest, JsonRpcResponse,
 };
 use gate_recorder::{EventRecord, PinVerification, Recorder, SnapshotRecord};
 use gate_redact::SecretRedactor;
@@ -123,7 +123,7 @@ impl GatePipeline {
                     let reason = format!(
                         "Direct invocation of tool '{tool_label}' blocked: tool status is '{pin_status}'. Re-trust it in the mcp-gate console if this change was intentional."
                     );
-                    let ev = EventRecord {
+                    let mut ev = EventRecord {
                         id: event_id,
                         session_id: self.session_id.clone(),
                         server_name: self.server_name.clone(),
@@ -136,10 +136,13 @@ impl GatePipeline {
                         result_redacted_json: None,
                         secrets_redacted_count: outbound_findings.len(),
                         est_tokens: 0,
+                        tokens_saved: 0,
                         latency_ms: started_at.elapsed().as_millis() as u64,
                         created_at: Utc::now().timestamp_millis(),
+                        prev_hash: None,
+                        event_hash: None,
                     };
-                    let _ = self.recorder.record_event(&ev);
+                    let _ = self.recorder.record_event_chained(&mut ev);
                     self.hub.publish_event(&ev);
 
                     return PreForwardOutcome::ShortCircuit(JsonRpcResponse::error(
@@ -166,7 +169,7 @@ impl GatePipeline {
                 let reason = decision.reason.clone().unwrap_or_else(|| {
                     format!("Blocked by policy rule '{}'", decision.matched_rule)
                 });
-                let ev = EventRecord {
+                let mut ev = EventRecord {
                     id: event_id,
                     session_id: self.session_id.clone(),
                     server_name: self.server_name.clone(),
@@ -179,10 +182,13 @@ impl GatePipeline {
                     result_redacted_json: None,
                     secrets_redacted_count: outbound_redactions,
                     est_tokens: 0,
+                    tokens_saved: 0,
                     latency_ms: started_at.elapsed().as_millis() as u64,
                     created_at: Utc::now().timestamp_millis(),
+                    prev_hash: None,
+                    event_hash: None,
                 };
-                let _ = self.recorder.record_event(&ev);
+                let _ = self.recorder.record_event_chained(&mut ev);
                 self.hub.publish_event(&ev);
 
                 return PreForwardOutcome::ShortCircuit(JsonRpcResponse::error(
@@ -197,6 +203,7 @@ impl GatePipeline {
                     &self.server_name,
                     &tool_label,
                     decision.loop_breaker_tripped,
+                    decision.taint_escalated,
                 );
                 let outcome = self
                     .hub
@@ -207,6 +214,7 @@ impl GatePipeline {
                         reason: decision.reason.clone(),
                         args_redacted_json: args_redacted_json.clone(),
                         loop_breaker_tripped: decision.loop_breaker_tripped,
+                        taint_escalated: decision.taint_escalated,
                         timeout_secs: decision.timeout_seconds,
                     })
                     .await;
@@ -219,7 +227,7 @@ impl GatePipeline {
                         let reason = user_reason.unwrap_or_else(|| {
                             "Denied by human operator via mcp-gate console.".to_string()
                         });
-                        let ev = EventRecord {
+                        let mut ev = EventRecord {
                             id: event_id,
                             session_id: self.session_id.clone(),
                             server_name: self.server_name.clone(),
@@ -232,10 +240,13 @@ impl GatePipeline {
                             result_redacted_json: None,
                             secrets_redacted_count: outbound_redactions,
                             est_tokens: 0,
+                            tokens_saved: 0,
                             latency_ms: started_at.elapsed().as_millis() as u64,
                             created_at: Utc::now().timestamp_millis(),
+                            prev_hash: None,
+                            event_hash: None,
                         };
-                        let _ = self.recorder.record_event(&ev);
+                        let _ = self.recorder.record_event_chained(&mut ev);
                         self.hub.publish_event(&ev);
 
                         return PreForwardOutcome::ShortCircuit(JsonRpcResponse::error(
@@ -250,7 +261,7 @@ impl GatePipeline {
                             "Approval timed out after {}s without operator response.",
                             decision.timeout_seconds
                         );
-                        let ev = EventRecord {
+                        let mut ev = EventRecord {
                             id: event_id,
                             session_id: self.session_id.clone(),
                             server_name: self.server_name.clone(),
@@ -263,10 +274,13 @@ impl GatePipeline {
                             result_redacted_json: None,
                             secrets_redacted_count: outbound_redactions,
                             est_tokens: 0,
+                            tokens_saved: 0,
                             latency_ms: started_at.elapsed().as_millis() as u64,
                             created_at: Utc::now().timestamp_millis(),
+                            prev_hash: None,
+                            event_hash: None,
                         };
-                        let _ = self.recorder.record_event(&ev);
+                        let _ = self.recorder.record_event_chained(&mut ev);
                         self.hub.publish_event(&ev);
 
                         return PreForwardOutcome::ShortCircuit(JsonRpcResponse::error(
@@ -348,18 +362,56 @@ impl GatePipeline {
                 .capture_after_snapshot(&snap.id, path, max_bytes);
         }
 
-        // 3. Inbound secret redaction + token estimation
+        // 3. Inbound secret redaction + output token compaction + private taint marking
         let mut inbound_redactions = 0usize;
         let mut est_tokens = 0usize;
+        let mut tokens_saved = 0usize;
         let mut result_redacted_json = None;
 
         if let Some(ref res_val) = resp.result {
             let (redacted_res, findings) = self.redactor.redact_json(res_val);
             inbound_redactions = findings.len();
+            if inbound_redactions > 0 {
+                let source = ctx.tool_name.as_deref().unwrap_or(&ctx.method);
+                self.policy.mark_private_taint(source);
+            }
+
+            let redact_inbound =
+                self.policy.config().security.redact_secrets.inbound && inbound_redactions > 0;
+            let mut forwarded_res = if redact_inbound {
+                redacted_res.clone()
+            } else {
+                res_val.clone()
+            };
+
             est_tokens = estimate_tokens(&redacted_res);
             result_redacted_json = serde_json::to_string(&redacted_res).ok();
 
-            if self.policy.config().security.redact_secrets.inbound && inbound_redactions > 0 {
+            let og = &self.policy.config().output_guard;
+            if og.enabled && estimate_tokens(&forwarded_res) > og.max_result_tokens {
+                // Always archive the redacted representation so raw secrets never hit disk
+                let full_redacted = serde_json::to_string_pretty(&redacted_res)
+                    .unwrap_or_else(|_| redacted_res.to_string());
+                let archive_hint = self
+                    .recorder
+                    .archive_output_text(&full_redacted)
+                    .ok()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "~/.mcp-gate/blobs/".to_string());
+
+                if let Some(outcome) =
+                    compact_tool_result(&forwarded_res, og.max_result_tokens, &archive_hint)
+                {
+                    forwarded_res = outcome.compacted_value;
+                    est_tokens = outcome.compacted_tokens;
+                    tokens_saved = outcome.tokens_saved;
+                    let (audit_compacted, _) = self.redactor.redact_json(&forwarded_res);
+                    result_redacted_json = serde_json::to_string(&audit_compacted).ok();
+                    resp.result = Some(forwarded_res);
+                } else if redact_inbound {
+                    resp.result = Some(redacted_res);
+                }
+            } else if redact_inbound {
                 resp.result = Some(redacted_res);
             }
         } else if let Some(ref mut err) = resp.error {
@@ -371,6 +423,10 @@ impl GatePipeline {
                 redacted_data_val = Some(rd);
             }
             inbound_redactions = findings.len();
+            if inbound_redactions > 0 {
+                let source = ctx.tool_name.as_deref().unwrap_or(&ctx.method);
+                self.policy.mark_private_taint(source);
+            }
 
             if self.policy.config().security.redact_secrets.inbound && inbound_redactions > 0 {
                 err.message = redacted_msg;
@@ -385,7 +441,7 @@ impl GatePipeline {
 
         // Record tool calls & resource reads (skip noisy ping/initialize unless desired)
         if ctx.tool_name.is_some() {
-            let ev = EventRecord {
+            let mut ev = EventRecord {
                 id: ctx.event_id,
                 session_id: self.session_id.clone(),
                 server_name: self.server_name.clone(),
@@ -398,10 +454,13 @@ impl GatePipeline {
                 result_redacted_json,
                 secrets_redacted_count: ctx.outbound_redactions + inbound_redactions,
                 est_tokens,
+                tokens_saved,
                 latency_ms: ctx.started_at.elapsed().as_millis() as u64,
                 created_at: Utc::now().timestamp_millis(),
+                prev_hash: None,
+                event_hash: None,
             };
-            let _ = self.recorder.record_event(&ev);
+            let _ = self.recorder.record_event_chained(&mut ev);
             self.hub.publish_event(&ev);
         }
 
@@ -445,7 +504,7 @@ impl GatePipeline {
                     if should_block {
                         blocked_tool_names.push(tool.name.clone());
                     }
-                    let ev = EventRecord {
+                    let mut ev = EventRecord {
                         id: Uuid::new_v4().to_string(),
                         session_id: self.session_id.clone(),
                         server_name: self.server_name.clone(),
@@ -463,10 +522,13 @@ impl GatePipeline {
                         result_redacted_json: None,
                         secrets_redacted_count: 0,
                         est_tokens: estimate_tokens(&json!(tool.description)),
+                        tokens_saved: 0,
                         latency_ms: ctx.started_at.elapsed().as_millis() as u64,
                         created_at: Utc::now().timestamp_millis(),
+                        prev_hash: None,
+                        event_hash: None,
                     };
-                    let _ = self.recorder.record_event(&ev);
+                    let _ = self.recorder.record_event_chained(&mut ev);
                     self.hub.publish_event(&ev);
                 }
                 Ok(PinVerification::RugPullDetected {
@@ -479,7 +541,7 @@ impl GatePipeline {
                     if should_block {
                         blocked_tool_names.push(tool.name.clone());
                     }
-                    let ev = EventRecord {
+                    let mut ev = EventRecord {
                         id: Uuid::new_v4().to_string(),
                         session_id: self.session_id.clone(),
                         server_name: self.server_name.clone(),
@@ -504,10 +566,13 @@ impl GatePipeline {
                         result_redacted_json: None,
                         secrets_redacted_count: 0,
                         est_tokens: 0,
+                        tokens_saved: 0,
                         latency_ms: ctx.started_at.elapsed().as_millis() as u64,
                         created_at: Utc::now().timestamp_millis(),
+                        prev_hash: None,
+                        event_hash: None,
                     };
-                    let _ = self.recorder.record_event(&ev);
+                    let _ = self.recorder.record_event_chained(&mut ev);
                     self.hub.publish_event(&ev);
                 }
                 _ => {}

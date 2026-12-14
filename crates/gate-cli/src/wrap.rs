@@ -4,16 +4,22 @@ use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
 use tokio::sync::{mpsc, Mutex};
 use tokio::task::JoinSet;
 
 use crate::pipeline::{GatePipeline, PendingRequestContext, PreForwardOutcome};
+use crate::sandbox::{prepare_sandboxed_command, SandboxConfig};
 
 /// Runs a transparent, zero-stdout-pollution stdio MCP proxy around an upstream child process.
-pub async fn run_stdio_wrap(pipeline: GatePipeline, cmd: String, args: Vec<String>) -> Result<()> {
-    let mut child = Command::new(&cmd)
-        .args(&args)
+pub async fn run_stdio_wrap(
+    pipeline: GatePipeline,
+    cmd: String,
+    args: Vec<String>,
+    sandbox: SandboxConfig,
+) -> Result<()> {
+    let mut prepared = prepare_sandboxed_command(&cmd, &args, &sandbox)?;
+    let mut child = prepared
+        .command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())

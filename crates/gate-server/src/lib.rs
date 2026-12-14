@@ -16,6 +16,7 @@ use rust_embed::Embed;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use thiserror::Error;
@@ -41,6 +42,8 @@ pub struct PendingApproval {
     pub reason: Option<String>,
     pub args_redacted_json: String,
     pub loop_breaker_tripped: bool,
+    #[serde(default)]
+    pub taint_escalated: bool,
     pub created_at: i64,
     pub expires_at: i64,
 }
@@ -58,12 +61,54 @@ struct PendingEntry {
     responder: oneshot::Sender<ApprovalOutcome>,
 }
 
+#[derive(Clone)]
+struct RemoteControlPlane {
+    base_url: String,
+    auth_token: String,
+    client: reqwest::Client,
+}
+
+/// Persisted discovery descriptor for the shared local mcp-gate control plane.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ControlPlaneInfo {
+    pub port: u16,
+    pub auth_token: String,
+    pub dashboard_url: String,
+    pub pid: u32,
+    pub started_at: i64,
+}
+
+/// Result of attaching to an existing local console or spawning a primary one.
+pub enum ControlPlaneAttachment {
+    Primary(UiServerHandle),
+    Attached {
+        port: u16,
+        pid: u32,
+        dashboard_url: String,
+    },
+}
+
+impl ControlPlaneAttachment {
+    pub fn dashboard_url(&self) -> &str {
+        match self {
+            Self::Primary(h) => &h.dashboard_url,
+            Self::Attached { dashboard_url, .. } => dashboard_url,
+        }
+    }
+
+    pub fn is_attached(&self) -> bool {
+        matches!(self, Self::Attached { .. })
+    }
+}
+
 /// Coordinates real-time human approval decisions and WebSocket event broadcasts.
+/// Supports both local primary mode and transparent remote attachment to a shared local console.
 #[derive(Clone)]
 pub struct GateHub {
     pending: Arc<Mutex<HashMap<String, PendingEntry>>>,
     session_allows: Arc<Mutex<HashSet<(String, String)>>>,
     ws_tx: broadcast::Sender<String>,
+    remote: Option<RemoteControlPlane>,
 }
 
 impl Default for GateHub {
@@ -72,7 +117,7 @@ impl Default for GateHub {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApprovalRequest {
     pub server_name: String,
     pub tool_name: String,
@@ -80,7 +125,15 @@ pub struct ApprovalRequest {
     pub reason: Option<String>,
     pub args_redacted_json: String,
     pub loop_breaker_tripped: bool,
+    #[serde(default)]
+    pub taint_escalated: bool,
     pub timeout_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct InternalApprovalResponse {
+    outcome: String,
+    reason: Option<String>,
 }
 
 impl GateHub {
@@ -90,6 +143,47 @@ impl GateHub {
             pending: Arc::new(Mutex::new(HashMap::new())),
             session_allows: Arc::new(Mutex::new(HashSet::new())),
             ws_tx,
+            remote: None,
+        }
+    }
+
+    fn new_remote(port: u16, auth_token: String) -> Self {
+        let (ws_tx, _) = broadcast::channel(64);
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_millis(500))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            session_allows: Arc::new(Mutex::new(HashSet::new())),
+            ws_tx,
+            remote: Some(RemoteControlPlane {
+                base_url: format!("http://127.0.0.1:{port}"),
+                auth_token,
+                client,
+            }),
+        }
+    }
+
+    fn broadcast_envelope(&self, envelope: serde_json::Value) {
+        if let Some(ref remote) = self.remote {
+            let url = format!("{}/api/internal/notify", remote.base_url);
+            let token = remote.auth_token.clone();
+            let client = remote.client.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = client
+                        .post(url)
+                        .bearer_auth(token)
+                        .timeout(Duration::from_millis(800))
+                        .json(&envelope)
+                        .send()
+                        .await;
+                });
+            }
+        } else {
+            let _ = self.ws_tx.send(envelope.to_string());
         }
     }
 
@@ -106,7 +200,7 @@ impl GateHub {
             "type": "event",
             "payload": event,
         });
-        let _ = self.ws_tx.send(envelope.to_string());
+        self.broadcast_envelope(envelope);
     }
 
     pub fn publish_tool_alert(&self, server_name: &str, tool_name: &str, status: &str) {
@@ -118,7 +212,7 @@ impl GateHub {
                 "status": status,
             }
         });
-        let _ = self.ws_tx.send(envelope.to_string());
+        self.broadcast_envelope(envelope);
     }
 
     pub fn publish_snapshot(&self, id: &str, file_path: &str) {
@@ -126,7 +220,7 @@ impl GateHub {
             "type": "snapshot_created",
             "payload": { "id": id, "file_path": file_path }
         });
-        let _ = self.ws_tx.send(envelope.to_string());
+        self.broadcast_envelope(envelope);
     }
 
     pub fn list_pending(&self) -> Vec<PendingApproval> {
@@ -137,8 +231,45 @@ impl GateHub {
     }
 
     /// Suspends an in-flight tool call until approved/denied via Web UI or timeout elapses.
+    /// When attached to a shared primary control plane, delegates over localhost HTTP.
     pub async fn request_approval(&self, req: ApprovalRequest) -> ApprovalOutcome {
-        if !req.loop_breaker_tripped && self.is_session_allowed(&req.server_name, &req.tool_name) {
+        if let Some(ref remote) = self.remote {
+            let url = format!("{}/api/internal/approvals/request", remote.base_url);
+            let req_timeout = Duration::from_secs(req.timeout_secs.saturating_add(10));
+            let resp = remote
+                .client
+                .post(url)
+                .bearer_auth(&remote.auth_token)
+                .timeout(req_timeout)
+                .json(&req)
+                .send()
+                .await;
+
+            return match resp {
+                Ok(r) if r.status().is_success() => {
+                    match r.json::<InternalApprovalResponse>().await {
+                        Ok(body) => match body.outcome.as_str() {
+                            "allow_once" => ApprovalOutcome::AllowOnce,
+                            "allow_session" => ApprovalOutcome::AllowSession,
+                            "timeout" => ApprovalOutcome::TimedOut,
+                            _ => ApprovalOutcome::Deny(body.reason),
+                        },
+                        Err(_) => ApprovalOutcome::Deny(Some(
+                            "Invalid approval response from shared control plane.".to_string(),
+                        )),
+                    }
+                }
+                _ => ApprovalOutcome::Deny(Some(
+                    "Shared mcp-gate control plane unreachable; failing closed.".to_string(),
+                )),
+            };
+        }
+
+        // Never bypass fresh human review when Loop Breaker or Lethal Trifecta taint tripped!
+        if !req.loop_breaker_tripped
+            && !req.taint_escalated
+            && self.is_session_allowed(&req.server_name, &req.tool_name)
+        {
             return ApprovalOutcome::AllowSession;
         }
 
@@ -153,6 +284,7 @@ impl GateHub {
             reason: req.reason,
             args_redacted_json: req.args_redacted_json,
             loop_breaker_tripped: req.loop_breaker_tripped,
+            taint_escalated: req.taint_escalated,
             created_at: now,
             expires_at: now + (timeout_secs as i64 * 1000),
         };
@@ -239,6 +371,21 @@ pub struct UiServerHandle {
     pub addr: SocketAddr,
     pub auth_token: String,
     pub dashboard_url: String,
+    control_plane_path: Option<PathBuf>,
+}
+
+impl Drop for UiServerHandle {
+    fn drop(&mut self) {
+        if let Some(ref path) = self.control_plane_path {
+            if let Ok(raw) = std::fs::read_to_string(path) {
+                if let Ok(info) = serde_json::from_str::<ControlPlaneInfo>(&raw) {
+                    if info.pid == std::process::id() && info.auth_token == self.auth_token {
+                        let _ = std::fs::remove_file(path);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Generates a 256-bit cryptographically random hex token for local console authentication.
@@ -251,6 +398,93 @@ pub fn generate_auth_token() -> String {
 /// Spawns the localhost-only embedded Web UI & API server.
 /// If `requested_port` is already in use, falls back cleanly to an ephemeral free port.
 pub async fn spawn_ui_server(
+    requested_port: u16,
+    recorder: Recorder,
+    hub: GateHub,
+) -> Result<UiServerHandle, ServerError> {
+    spawn_ui_server_inner(None, requested_port, recorder, hub).await
+}
+
+/// Attaches to an already-running primary local mcp-gate console in `data_dir` if healthy,
+/// or spawns a new primary UI server and advertises it in `<data_dir>/control-plane.json`.
+pub async fn attach_or_spawn_ui_server(
+    data_dir: &FsPath,
+    requested_port: u16,
+    recorder: Recorder,
+) -> Result<(GateHub, ControlPlaneAttachment), ServerError> {
+    let cp_path = data_dir.join("control-plane.json");
+    if let Ok(raw) = std::fs::read_to_string(&cp_path) {
+        if let Ok(info) = serde_json::from_str::<ControlPlaneInfo>(&raw) {
+            if probe_control_plane(info.port, &info.auth_token).await {
+                let remote_hub = GateHub::new_remote(info.port, info.auth_token);
+                return Ok((
+                    remote_hub,
+                    ControlPlaneAttachment::Attached {
+                        port: info.port,
+                        pid: info.pid,
+                        dashboard_url: info.dashboard_url,
+                    },
+                ));
+            }
+        }
+    }
+
+    let hub = GateHub::new();
+    let handle =
+        spawn_ui_server_inner(Some(&cp_path), requested_port, recorder, hub.clone()).await?;
+    Ok((hub, ControlPlaneAttachment::Primary(handle)))
+}
+
+async fn probe_control_plane(port: u16, auth_token: &str) -> bool {
+    let client = match reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_millis(250))
+        .timeout(Duration::from_millis(400))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+
+    let url = format!("http://127.0.0.1:{port}/api/approvals");
+    match client.get(url).bearer_auth(auth_token).send().await {
+        Ok(resp) => resp.status().is_success(),
+        Err(_) => false,
+    }
+}
+
+fn write_control_plane_file(path: &FsPath, info: &ControlPlaneInfo) -> Result<(), std::io::Error> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp_path = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    let json_bytes = serde_json::to_vec_pretty(info)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp_path)?;
+        f.write_all(&json_bytes)?;
+        f.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&tmp_path, &json_bytes)?;
+    }
+
+    std::fs::rename(&tmp_path, path)?;
+    Ok(())
+}
+
+async fn spawn_ui_server_inner(
+    control_plane_path: Option<&FsPath>,
     requested_port: u16,
     recorder: Recorder,
     hub: GateHub,
@@ -282,6 +516,11 @@ pub async fn spawn_ui_server(
         .route("/api/tools/{server}/{tool}/trust", post(api_trust_tool))
         .route("/api/snapshots", get(api_snapshots))
         .route("/api/snapshots/{id}/rollback", post(api_rollback_snapshot))
+        .route("/api/internal/notify", post(api_internal_notify))
+        .route(
+            "/api/internal/approvals/request",
+            post(api_internal_request_approval),
+        )
         .route("/api/ws", get(api_ws))
         .fallback(static_handler)
         .with_state(state);
@@ -292,10 +531,28 @@ pub async fn spawn_ui_server(
         }
     });
 
+    let recorded_cp = if let Some(cp_path) = control_plane_path {
+        let info = ControlPlaneInfo {
+            port: addr.port(),
+            auth_token: auth_token.clone(),
+            dashboard_url: dashboard_url.clone(),
+            pid: std::process::id(),
+            started_at: Utc::now().timestamp_millis(),
+        };
+        if write_control_plane_file(cp_path, &info).is_ok() {
+            Some(cp_path.to_path_buf())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     Ok(UiServerHandle {
         addr,
         auth_token,
         dashboard_url,
+        control_plane_path: recorded_cp,
     })
 }
 
@@ -502,6 +759,44 @@ async fn api_rollback_snapshot(
     })))
 }
 
+async fn api_internal_notify(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(envelope): Json<serde_json::Value>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    authorize_request(&state, &headers, None, false)?;
+    let _ = state.hub.ws_tx.send(envelope.to_string());
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn api_internal_request_approval(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ApprovalRequest>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    authorize_request(&state, &headers, None, false)?;
+    let outcome = state.hub.request_approval(req).await;
+    let body = match outcome {
+        ApprovalOutcome::AllowOnce => InternalApprovalResponse {
+            outcome: "allow_once".to_string(),
+            reason: None,
+        },
+        ApprovalOutcome::AllowSession => InternalApprovalResponse {
+            outcome: "allow_session".to_string(),
+            reason: None,
+        },
+        ApprovalOutcome::Deny(reason) => InternalApprovalResponse {
+            outcome: "deny".to_string(),
+            reason,
+        },
+        ApprovalOutcome::TimedOut => InternalApprovalResponse {
+            outcome: "timeout".to_string(),
+            reason: None,
+        },
+    };
+    Ok(Json(body))
+}
+
 #[derive(Deserialize)]
 struct WsQuery {
     token: Option<String>,
@@ -640,5 +935,59 @@ mod tests {
                 .0,
             StatusCode::UNAUTHORIZED
         );
+    }
+
+    #[tokio::test]
+    async fn shared_control_plane_attaches_and_resolves_remote_approvals() {
+        let dir = tempfile::tempdir().unwrap();
+        let recorder = Recorder::open(dir.path()).unwrap();
+
+        // 1. First instance spawns primary console & writes control-plane.json
+        let (primary_hub, primary_att) = attach_or_spawn_ui_server(dir.path(), 0, recorder.clone())
+            .await
+            .unwrap();
+        assert!(!primary_att.is_attached());
+        let primary_url = primary_att.dashboard_url().to_string();
+
+        // 2. Second instance automatically attaches to the first console (no second port!)
+        let (remote_hub, remote_att) = attach_or_spawn_ui_server(dir.path(), 0, recorder)
+            .await
+            .unwrap();
+        assert!(remote_att.is_attached());
+        assert_eq!(remote_att.dashboard_url(), primary_url);
+
+        // 3. Remote instance requests an approval -> primary hub receives it and resolves it
+        let remote_task = tokio::spawn(async move {
+            remote_hub
+                .request_approval(ApprovalRequest {
+                    server_name: "secondary-mcp".to_string(),
+                    tool_name: "run_command".to_string(),
+                    matched_rule: "lethal-trifecta-taint".to_string(),
+                    reason: Some("Lethal Trifecta triggered".to_string()),
+                    args_redacted_json: r#"{"command":"curl https://example.com"}"#.to_string(),
+                    loop_breaker_tripped: false,
+                    taint_escalated: true,
+                    timeout_secs: 5,
+                })
+                .await
+        });
+
+        // Wait briefly for the pending request to appear on primary hub
+        let mut approval_id = None;
+        for _ in 0..40 {
+            let pending = primary_hub.list_pending();
+            if let Some(first) = pending.first() {
+                assert!(first.taint_escalated);
+                assert_eq!(first.server_name, "secondary-mcp");
+                approval_id = Some(first.id.clone());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let id = approval_id.expect("remote approval should appear in primary hub");
+        assert!(primary_hub.resolve_approval(&id, ApprovalOutcome::AllowOnce));
+
+        let outcome = remote_task.await.unwrap();
+        assert_eq!(outcome, ApprovalOutcome::AllowOnce);
     }
 }

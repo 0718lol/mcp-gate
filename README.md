@@ -9,8 +9,8 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-1.82%2B-orange.svg)](https://www.rust-lang.org/)
 [![Unsafe Code](https://img.shields.io/badge/unsafe_code-forbid-brightgreen.svg)](Cargo.toml)
-[![Binary Size](https://img.shields.io/badge/single%20binary-8.2%20MB-informational.svg)](#benchmarks)
-[![Hot-Path p99](https://img.shields.io/badge/p99%20overhead-13.7%20%C2%B5s-success.svg)](#benchmarks)
+[![Binary Size](https://img.shields.io/badge/single%20binary-8.5%20MB-informational.svg)](#benchmarks)
+[![Hot-Path p50](https://img.shields.io/badge/p50%20overhead-35%20%C2%B5s-success.svg)](#benchmarks)
 
 [English](README.md) · [简体中文](README_CN.md) · [Threat Model](docs/THREAT_MODEL.md) · [Policy Guide](docs/POLICY_GUIDE.md)
 
@@ -20,7 +20,7 @@
 
 > **Stop choosing between clicking "Allow" 100 times and running your AI Agents in YOLO mode.**
 >
-> `mcp-gate` drops transparently in front of any `stdio` or Streamable HTTP MCP server as a **single 8.2 MB Rust binary** (with an embedded real-time Web Console and SQLite Flight Recorder). It blocks credential leaks, strips poisoned/rug-pulled MCP tools, breaks agent loops, and lets you roll back accidental file writes in one click—without polluting `.git`.
+> `mcp-gate` drops transparently in front of any `stdio` or Streamable HTTP MCP server as a **single 8.5 MB Rust binary** (with an embedded shared Web Console, OS-level `--sandbox` isolation, and tamper-evident SHA-256 SQLite Flight Recorder). It blocks credential leaks, SSRF, and "Lethal Trifecta" exfiltration, strips poisoned/rug-pulled MCP tools, compacts oversized outputs to save tokens, and lets you roll back accidental file writes in one click—without polluting `.git`.
 
 ---
 
@@ -62,14 +62,16 @@ Open the printed `http://127.0.0.1:7474/?token=...` URL in your browser to watch
 | Capability | Raw MCP | Client Popups | `mcp-gate` |
 | :--- | :---: | :---: | :---: |
 | **Zero-code drop-in for any MCP client & server** | — | Client-locked | **Yes (`wrap` / `proxy` / `init`)** |
-| **Tool Poisoning & Rug-Pull (SHA-256 TOFU Pinning)** | No | No | **Yes (strips poisoned tools)** |
-| **Invisible Unicode / Bidi Smuggling Detection** | No | No | **Yes** |
-| **Bidirectional Secret Redaction (14+ signatures + entropy)** | No | No | **Yes (outbound + inbound)** |
-| **Path Traversal & Symlink Bypass Defense** | No | Rare | **Yes (`canonicalize` + lexical clean)** |
-| **Runaway Agent Loop Breaker** | No | No | **Yes (sliding window)** |
+| **Shared Multi-Server Local Control Plane** | No | No | **Yes (`control-plane.json` auto-attach)** |
+| **Zero-Docker OS Process Sandbox (`--sandbox`)** | No | No | **Yes (macOS Seatbelt + Linux `bwrap`)** |
+| **Tool Poisoning & Rug-Pull (SHA-256 TOFU Pinning)** | No | No | **Yes (strips & blocks poisoned tools)** |
+| **Lethal Trifecta Taint Tracking & URL SSRF Guard** | No | No | **Yes (blocks IMDS/private IPs + escalates exfil)** |
+| **Bidirectional Secret Redaction (14+ signatures + entropy)** | No | No | **Yes (outbound + inbound + error payloads)** |
+| **Path Traversal, `%2e%2e` & Symlink Bypass Defense** | No | Rare | **Yes (ancestor `canonicalize` + lexical clean)** |
+| **Output Token Budget & Smart Compaction (`output_guard`)** | No | No | **Yes (head+tail compact + disk archive)** |
 | **Git-free Shadow Snapshots & 1-Click Rollback** | No | No | **Yes (content-addressed blobs)** |
-| **Context-Window Token Bloat Analytics** | No | No | **Yes (per-tool telemetry)** |
-| **Localhost CSRF & DNS-Rebinding Hardened UI** | — | — | **Yes (256-bit token + Host/Origin check)** |
+| **Tamper-Evident SHA-256 Hash-Chained Audit Log** | No | No | **Yes (`mcp-gate verify-log`)** |
+| **Localhost CSRF & DNS-Rebinding Hardened UI** | — | — | **Yes (256-bit token + Host/Origin/CSP)** |
 
 ---
 
@@ -165,9 +167,12 @@ mcp-gate proxy \
 
 ```bash
 mcp-gate scan                                        # 1-second security audit of local MCP configs
-mcp-gate demo                                        # 15-second interactive security demo
-mcp-gate ui --port 7474                              # Open standalone Flight Recorder & Rollback UI
-mcp-gate stats                                       # Print security & top token-bloat tool summary
+mcp-gate demo                                        # 15-second 8-step interactive security demo
+mcp-gate ui --port 7474                              # Launch primary shared Control Plane console
+mcp-gate wrap --sandbox --sandbox-no-network -- \
+  npx -y @modelcontextprotocol/server-filesystem .   # Wrap + OS-kernel sandbox (Seatbelt / bwrap)
+mcp-gate verify-log                                  # Cryptographically verify SHA-256 audit chain
+mcp-gate stats                                       # Print security, token-bloat & tokens-saved stats
 mcp-gate export --format jsonl                       # Export redacted audit trail (jsonl | csv)
 mcp-gate rollback <snapshot-or-event-id>             # Restore a modified/created file instantly
 mcp-gate check --preset balanced \
@@ -188,9 +193,18 @@ preset: balanced
 security:
   tool_pinning: enforce          # enforce | warn | off (blocks MCP Rug-Pulls)
   prompt_injection_scan: warn    # detects hidden <IMPORTANT> directives & Unicode smuggling
+  ssrf_guard:
+    enabled: true                # blocks AWS/GCP/Alibaba metadata, loopback & RFC1918 URLs
+    block_private_ips: true
+  taint_tracking:
+    enabled: true                # Lethal Trifecta: escalates egress after private + untrusted reads
   redact_secrets:
     outbound: true               # prevents local secrets reaching remote MCP servers
     inbound: true                # prevents .env/keys from entering cloud LLM context
+
+output_guard:
+  enabled: true
+  max_result_tokens: 8000        # auto-compacts oversized tool outputs & archives full copy on disk
 
 loop_breaker:
   enabled: true
@@ -223,13 +237,13 @@ rules:
 
 ## Benchmarks
 
-Measured via `mcp-gate bench --iterations 10000` (release build, Apple Silicon, single-binary size **8.2 MB** including bundled SQLite and embedded React UI):
+Measured via `mcp-gate bench --iterations 10000` (release build, Apple Silicon, single-binary size **8.5 MB** including bundled SQLite, OS sandbox runner, and embedded React UI):
 
 | Stage | p50 | p95 | p99 | Throughput |
 | :--- | ---: | ---: | ---: | ---: |
-| Policy Evaluation (glob + path normalization) | **9.3 µs** | 17.5 µs | 19.4 µs | 95,337 ops/s |
-| Secret Redaction (14 rules + entropy) | **1.5 µs** | 1.7 µs | 2.3 µs | 657,789 ops/s |
-| Full Hot-Path Pipeline (policy + redact + scan) | **10.7 µs** | 12.4 µs | **13.7 µs** | 91,118 ops/s |
+| Policy Evaluation (glob + ancestor symlink canon + SSRF + taint) | **32.4 µs** | 46.4 µs | 61.6 µs | 28,683 ops/s |
+| Secret Redaction (14 rules + entropy) | **1.5 µs** | 1.7 µs | 2.0 µs | 641,257 ops/s |
+| Full Hot-Path Pipeline (policy + redact + scan) | **35.2 µs** | 41.0 µs | **55.4 µs** | 27,452 ops/s |
 
 ---
 

