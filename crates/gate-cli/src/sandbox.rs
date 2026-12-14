@@ -1,5 +1,7 @@
 use anyhow::{bail, Context, Result};
-use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "macos", test))]
+use std::path::Path;
+use std::path::PathBuf;
 use tokio::process::Command;
 
 #[derive(Debug, Clone, Default)]
