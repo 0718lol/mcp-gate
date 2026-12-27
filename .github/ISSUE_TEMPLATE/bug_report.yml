@@ -1,0 +1,46 @@
+name: Bug Report
+description: Report a bug in mcp-gate proxy, sandbox, redactor, or web console
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: mcp-gate version
+      placeholder: "e.g. mcp-gate 0.2.1"
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Linux (x86_64)
+        - Linux (ARM64)
+        - Windows (x86_64)
+    validations:
+      required: true
+  - type: input
+    id: client
+    attributes:
+      label: MCP Client / Upstream Server
+      placeholder: "e.g. Claude Code / Cursor + @modelcontextprotocol/server-filesystem"
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      description: Redact any real API keys or private paths before submitting.
+      placeholder: |
+        1. Run `mcp-gate wrap -- ...`
+        2. Trigger tool call ...
+        3. Observe error ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs Actual Behavior
+    validations:
+      required: true

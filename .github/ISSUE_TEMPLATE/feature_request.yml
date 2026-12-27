@@ -1,0 +1,19 @@
+name: Feature or Policy Request
+description: Propose a new detector, policy rule, sandbox capability, or client integration
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Threat Scenario
+      description: What workflow or security risk are you trying to address?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Include example CLI flags or YAML policy syntax if helpful.
+    validations:
+      required: true
