@@ -27,7 +27,7 @@
 ## 一行安装 & 15 秒零配置体验
 
 ```bash
-# Homebrew（macOS / Linux x86_64）
+# Homebrew（macOS / Linux，支持 Intel 与 ARM64）
 brew install 0718lol/tap/mcp-gate
 
 # 或通用安装脚本（macOS / Linux，强制 fail-closed SHA-256 校验）

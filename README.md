@@ -27,7 +27,7 @@
 ## Quick Install & 15-Second Zero-Config Demo
 
 ```bash
-# Homebrew (macOS & Linux x86_64)
+# Homebrew (macOS & Linux — Intel & ARM64)
 brew install 0718lol/tap/mcp-gate
 
 # Or universal shell installer (macOS & Linux, fail-closed SHA-256 verified)
