@@ -11,9 +11,10 @@ OS="$(uname -s)"
 ARCH="$(uname -m)"
 
 case "${OS}-${ARCH}" in
-  Darwin-arm64)  TARGET="aarch64-apple-darwin" ;;
-  Darwin-x86_64) TARGET="x86_64-apple-darwin" ;;
-  Linux-x86_64)  TARGET="x86_64-unknown-linux-gnu" ;;
+  Darwin-arm64)            TARGET="aarch64-apple-darwin" ;;
+  Darwin-x86_64)           TARGET="x86_64-apple-darwin" ;;
+  Linux-x86_64)            TARGET="x86_64-unknown-linux-gnu" ;;
+  Linux-aarch64|Linux-arm64) TARGET="aarch64-unknown-linux-gnu" ;;
   *)
     echo "Unsupported platform: ${OS}-${ARCH}" >&2
     echo "Install from source with Cargo: cargo install --git https://github.com/${REPO} gate-cli" >&2
@@ -42,22 +43,36 @@ trap 'rm -rf "$TMPDIR"' EXIT
 echo "Downloading mcp-gate ${TAG} (${TARGET})..."
 curl -fsSL "$URL" -o "${TMPDIR}/${ARCHIVE}"
 
-if curl -fsSL "https://github.com/${REPO}/releases/download/${TAG}/SHA256SUMS.txt" -o "${TMPDIR}/SHA256SUMS.txt" 2>/dev/null; then
-  EXPECTED="$(grep "${ARCHIVE}" "${TMPDIR}/SHA256SUMS.txt" | awk '{print $1}')"
-  if [ -n "$EXPECTED" ]; then
-    if command -v shasum >/dev/null 2>&1; then
-      ACTUAL="$(shasum -a 256 "${TMPDIR}/${ARCHIVE}" | awk '{print $1}')"
-    elif command -v sha256sum >/dev/null 2>&1; then
-      ACTUAL="$(sha256sum "${TMPDIR}/${ARCHIVE}" | awk '{print $1}')"
-    else
-      ACTUAL="$EXPECTED"
-    fi
-    if [ "$EXPECTED" != "$ACTUAL" ]; then
-      echo "SHA-256 checksum mismatch! Expected ${EXPECTED}, got ${ACTUAL}" >&2
-      exit 1
-    fi
-    echo "SHA-256 checksum verified."
+if [ "${MCP_GATE_SKIP_VERIFY:-0}" = "1" ]; then
+  echo "Warning: skipping SHA-256 verification because MCP_GATE_SKIP_VERIFY=1 is set." >&2
+else
+  if ! curl -fsSL "https://github.com/${REPO}/releases/download/${TAG}/SHA256SUMS.txt" -o "${TMPDIR}/SHA256SUMS.txt"; then
+    echo "Error: failed to download SHA256SUMS.txt for ${TAG}. Aborting install (fail-closed)." >&2
+    echo "Set MCP_GATE_SKIP_VERIFY=1 only if you explicitly want to bypass checksum verification." >&2
+    exit 1
   fi
+
+  EXPECTED="$(tr -d '\r' < "${TMPDIR}/SHA256SUMS.txt" | awk -v f="${ARCHIVE}" '$2 == f || $2 == ("*" f) { print $1; exit }')"
+  if [ -z "$EXPECTED" ]; then
+    echo "Error: no SHA-256 entry found for ${ARCHIVE} in SHA256SUMS.txt. Aborting install." >&2
+    exit 1
+  fi
+
+  if command -v shasum >/dev/null 2>&1; then
+    ACTUAL="$(shasum -a 256 "${TMPDIR}/${ARCHIVE}" | awk '{print $1}')"
+  elif command -v sha256sum >/dev/null 2>&1; then
+    ACTUAL="$(sha256sum "${TMPDIR}/${ARCHIVE}" | awk '{print $1}')"
+  else
+    echo "Error: neither shasum nor sha256sum is installed; cannot verify archive integrity." >&2
+    echo "Install shasum/sha256sum or set MCP_GATE_SKIP_VERIFY=1 to bypass." >&2
+    exit 1
+  fi
+
+  if [ "$EXPECTED" != "$ACTUAL" ]; then
+    echo "SHA-256 checksum mismatch! Expected ${EXPECTED}, got ${ACTUAL}" >&2
+    exit 1
+  fi
+  echo "SHA-256 checksum verified."
 fi
 
 tar -xzf "${TMPDIR}/${ARCHIVE}" -C "${TMPDIR}"

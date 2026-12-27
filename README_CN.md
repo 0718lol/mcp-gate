@@ -27,7 +27,10 @@
 ## 一行安装 & 15 秒零配置体验
 
 ```bash
-# macOS / Linux（单文件二进制，自动校验 SHA-256）
+# Homebrew（macOS / Linux x86_64）
+brew install 0718lol/tap/mcp-gate
+
+# 或通用安装脚本（macOS / Linux，强制 fail-closed SHA-256 校验）
 curl -fsSL https://raw.githubusercontent.com/0718lol/mcp-gate/main/install.sh | sh
 
 # 或从源码构建（需 Rust 1.82+ 与 Node 20+）

@@ -27,7 +27,10 @@
 ## Quick Install & 15-Second Zero-Config Demo
 
 ```bash
-# macOS / Linux (verified single binary)
+# Homebrew (macOS & Linux x86_64)
+brew install 0718lol/tap/mcp-gate
+
+# Or universal shell installer (macOS & Linux, fail-closed SHA-256 verified)
 curl -fsSL https://raw.githubusercontent.com/0718lol/mcp-gate/main/install.sh | sh
 
 # Or build from source (Rust 1.82+ & Node 20+)
