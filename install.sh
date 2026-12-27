@@ -25,9 +25,14 @@ esac
 if [ -n "${MCP_GATE_VERSION:-}" ]; then
   TAG="$MCP_GATE_VERSION"
 else
-  TAG="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" \
-    | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
-    | head -n 1)"
+  # Resolve via GitHub web redirect first to avoid unauthenticated api.github.com 60 req/hr 403 limits on shared IPs.
+  LATEST_URL="$(curl -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest" 2>/dev/null || true)"
+  TAG="$(printf '%s\n' "$LATEST_URL" | sed -n 's#.*/releases/tag/\([^/?#]*\).*#\1#p')"
+  if [ -z "$TAG" ]; then
+    TAG="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" \
+      | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+      | head -n 1)"
+  fi
 fi
 
 if [ -z "$TAG" ]; then
