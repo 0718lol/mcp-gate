@@ -2,6 +2,16 @@
 
 All notable changes to `mcp-gate` are documented in this file.
 
+## [0.2.1] - 2026-12-27
+
+### Added
+- **Native Linux ARM64 (`aarch64-unknown-linux-gnu`) Release Binary**: Added `ubuntu-24.04-arm` to the Release workflow and `Linux-aarch64`/`Linux-arm64` auto-detection to `install.sh`.
+- **Official Homebrew Tap**: Install on macOS and Linux via `brew install 0718lol/tap/mcp-gate`.
+
+### Security & Packaging
+- **Fail-Closed `install.sh` Checksum Verification**: Abort installation if `SHA256SUMS.txt` cannot be fetched, if the archive entry is missing, or if neither `shasum` nor `sha256sum` is available (requires explicit `MCP_GATE_SKIP_VERIFY=1` to bypass).
+- **Exact Checksum Matching & LF Normalization**: Match exact archive filenames in `SHA256SUMS.txt` and strip Windows `\r` line endings during release packaging.
+
 ## [0.2.0] - 2026-12-14
 
 ### Added
